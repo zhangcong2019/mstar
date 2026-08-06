@@ -39,13 +39,17 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "higgs_audio": "higgs_audio.yaml",
 }
 
+DEVICE_CONFIGS: dict[tuple[str, str], str] = {
+    ("pi05", "xpu"): "pi05_xpu.yaml",
+}
+
 
 def _repo_root() -> Path:
     # mstar package lives at <repo>/mstar/ ; configs/ sits at <repo>/configs/.
     return Path(mstar.__file__).resolve().parent.parent
 
 
-def _resolve_config(model: str, override: str | None) -> str:
+def _resolve_config(model: str, override: str | None, device: str | None = None) -> str:
     if override:
         p = Path(override)
         if not p.exists():
@@ -55,11 +59,12 @@ def _resolve_config(model: str, override: str | None) -> str:
         avail = ", ".join(sorted(DEFAULT_CONFIGS))
         sys.exit(f"error: unknown model {model!r}. Known models: {avail}\n"
                  f"       (or pass --config <path.yaml> for a custom deployment)")
-    candidate = _repo_root() / "configs" / DEFAULT_CONFIGS[model]
+    config_name = DEVICE_CONFIGS.get((model, device), DEFAULT_CONFIGS[model])
+    candidate = _repo_root() / "configs" / config_name
     if candidate.exists():
         return str(candidate)
     # Fall back to a CWD-relative configs/ (e.g. running from a checkout).
-    cwd_candidate = Path("configs") / DEFAULT_CONFIGS[model]
+    cwd_candidate = Path("configs") / config_name
     if cwd_candidate.exists():
         return str(cwd_candidate)
     sys.exit(f"error: default config for {model!r} not found at {candidate}")
@@ -129,7 +134,7 @@ def _next_steps(model: str, host: str, port: int) -> str:
 
 
 def _serve(args: argparse.Namespace) -> None:
-    config = _resolve_config(args.model, args.config)
+    config = _resolve_config(args.model, args.config, args.device)
     if args.gpus is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
 
@@ -148,6 +153,8 @@ def _serve(args: argparse.Namespace) -> None:
     ]
     if args.cache_dir:
         argv += ["--cache-dir", args.cache_dir]
+    if args.device:
+        argv += ["--device", args.device]
     if args.log_stats:
         argv += ["--log-stats"]
     if args.log_stats_file:
@@ -169,6 +176,10 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", default="0.0.0.0")
     serve.add_argument("--port", type=int, default=8000)
     serve.add_argument("--gpus", default=None, help="CUDA_VISIBLE_DEVICES, e.g. '0' or '0,1,2'")
+    serve.add_argument(
+        "--device", default=None,
+        help="accelerator family for workers: cuda, xpu, or cpu (auto-detected by default)",
+    )
     serve.add_argument("--config", default=None, help="override the default config (path to YAML)")
     serve.add_argument("--cache-dir", default=None, help="HuggingFace weight cache directory")
     serve.add_argument("--socket-path-prefix", default=None, help="ZMQ IPC socket prefix")

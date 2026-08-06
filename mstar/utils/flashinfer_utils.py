@@ -19,7 +19,71 @@ import logging
 
 import torch
 
+from mstar.utils.device import autocast_device_type
+
 logger = logging.getLogger(__name__)
+
+
+def compute_token_page_map(
+    qo_indptr: torch.Tensor,
+    paged_kv_indptr: torch.Tensor,
+    paged_kv_indices: torch.Tensor,
+    paged_kv_last_page_len: torch.Tensor,
+    page_size: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Map each new token to its (page index, offset-within-page) slot.
+
+    Given the four FlashInfer index tensors describing the KV cache state
+    *after* the append, returns ``(token_to_page, token_to_cache)``, both
+    int64 of length ``total_new_tokens``, such that
+
+        kv_cache_layer[token_to_page, 0, token_to_cache] = k
+
+    writes every new key to the right paged slot.
+
+    Pure PyTorch and backend-independent — the FlashInfer prefill wrapper and
+    the XPU SDPA cache manager both plan their KV writes with this.
+
+    All four index tensors may live on CPU (that's the preferred form, see
+    ``FlashInferPrefillWrapper.plan``); they are moved to ``device`` here.
+    """
+    if qo_indptr.device != device:
+        qo_indptr = qo_indptr.to(device, non_blocking=True)
+        paged_kv_indptr = paged_kv_indptr.to(device, non_blocking=True)
+        paged_kv_indices = paged_kv_indices.to(device, non_blocking=True)
+        paged_kv_last_page_len = paged_kv_last_page_len.to(device, non_blocking=True)
+
+    n_req = qo_indptr.shape[0] - 1
+    starts = qo_indptr[:-1].to(torch.int32)
+    lens = (qo_indptr[1:] - qo_indptr[:-1]).to(torch.int32)
+    total_tokens = int(lens.sum().item())
+
+    # Pages/lengths AFTER append
+    num_pages_after = (paged_kv_indptr[1:] - paged_kv_indptr[:-1]).to(torch.int32)
+    kv_len_after = (num_pages_after - 1) * page_size + paged_kv_last_page_len
+
+    # Flatten to per-token indices
+    seg = torch.repeat_interleave(
+        torch.arange(n_req, dtype=torch.int32, device=device), lens
+    )
+    intra = torch.arange(
+        total_tokens, dtype=torch.int32, device=device
+    ) - torch.repeat_interleave(starts, lens)
+
+    # Absolute KV position per token
+    start_new = kv_len_after[seg] - lens[seg]
+    g = start_new + intra
+
+    # Map to page + offset
+    page_off = torch.div(g, page_size, rounding_mode="floor").to(torch.int32)
+    off_in_page = (g - page_off * page_size).to(torch.int32)
+    abs_page_ptr = paged_kv_indptr[:-1][seg] + page_off
+
+    return (
+        paged_kv_indices[abs_page_ptr].to(torch.long),
+        off_in_page.to(torch.long),
+    )
 
 
 @torch.compiler.disable
@@ -30,10 +94,21 @@ def run_rms_norm(
     rms_norm_dtype=None
 ):
     orig_dtype = input.dtype
+
+    if input.device.type != "cuda":
+        # No FlashInfer off CUDA. The fused kernel's only observable behaviour
+        # is `x * rsqrt(mean(x^2) + eps) * weight`; compute it in fp32 (the
+        # kernel accumulates in fp32 internally) and cast back.
+        x = input.to(torch.float32)
+        var = x.square().mean(dim=-1, keepdim=True)
+        normed = x * torch.rsqrt(var + eps) * weight.to(torch.float32)
+        return normed.to(orig_dtype)
+
+    autocast_type = autocast_device_type(input.device)
     if rms_norm_dtype is not None:
         input = input.to(rms_norm_dtype)
-    elif torch.is_autocast_enabled():
-        dtype = torch.get_autocast_dtype("cuda")
+    elif torch.is_autocast_enabled(autocast_type):
+        dtype = torch.get_autocast_dtype(autocast_type)
         input = input.to(dtype)
     elif input.dtype == torch.float32:
         # Unsupported dtype; must recast
@@ -211,41 +286,16 @@ class FlashInferPrefillWrapper:
             self._qo_indptr_buf = qo_indptr
 
         # Compute per-token page and offset for vectorized KV writes
-        n_req = qo_indptr.shape[0] - 1
-        starts = qo_indptr[:-1].to(torch.int32)
-        lens = (qo_indptr[1:] - qo_indptr[:-1]).to(torch.int32)
-        total_tokens = int(lens.sum().item())
+        token_to_page, token_to_cache = compute_token_page_map(
+            qo_indptr=qo_indptr,
+            paged_kv_indptr=paged_kv_indptr,
+            paged_kv_indices=paged_kv_indices,
+            paged_kv_last_page_len=paged_kv_last_page_len,
+            page_size=self.page_size,
+            device=self.device,
+        )
+        total_tokens = token_to_page.shape[0]
         self._total_tokens = total_tokens
-
-        # Pages/lengths AFTER append
-        num_pages_after = (
-            paged_kv_indptr[1:] - paged_kv_indptr[:-1]
-        ).to(torch.int32)
-        kv_len_after = (
-            (num_pages_after - 1) * self.page_size + paged_kv_last_page_len
-        )
-
-        # Flatten to per-token indices
-        seg = torch.repeat_interleave(
-            torch.arange(n_req, dtype=torch.int32, device=self.device), lens
-        )
-        intra = torch.arange(
-            total_tokens, dtype=torch.int32, device=self.device
-        ) - torch.repeat_interleave(starts, lens)
-
-        # Absolute KV position per token
-        start_new = kv_len_after[seg] - lens[seg]
-        g = start_new + intra
-
-        # Map to page + offset
-        page_off = torch.div(g, self.page_size, rounding_mode="floor").to(
-            torch.int32
-        )
-        off_in_page = (g - page_off * self.page_size).to(torch.int32)
-        abs_page_ptr = paged_kv_indptr[:-1][seg] + page_off
-
-        token_to_page = paged_kv_indices[abs_page_ptr].to(torch.long)
-        token_to_cache = off_in_page.to(torch.long)
 
         if self.use_cuda_graph:
             self.token_to_page[:total_tokens].copy_(token_to_page)

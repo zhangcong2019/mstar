@@ -23,12 +23,13 @@ from mstar.engine.base import NodeBatch
 from mstar.engine.cache_manager import BatchedCacheManager
 from mstar.engine.cuda_graph_config import BasicBatchedCudaGraphConfig, FlashInferPackedCudaGraphConfig
 from mstar.model.pi05.components.action_expert import Pi05ActionExpert, Pi05TimeMLP
-from mstar.model.pi05.components.flow_matching import sincos_timestep_embedding
+from mstar.model.pi05.components.flow_matching import sincos_timestep_embedding, timestep_omega
 from mstar.model.pi05.components.paligemma import Pi05PaliGemmaExpert
 from mstar.model.pi05.components.siglip import Pi05SiglipEncoder
 from mstar.model.pi05.config import Pi05Config
 from mstar.model.pi05.kernels.image_normalize import normalize_float_images
 from mstar.model.submodule_base import ARNodeInputs, ARNodeSubmodule, ModelInputsFromEngine, NodeInputs, NodeSubmodule
+from mstar.utils.device import autocast_device_type, supports_cuda_graphs
 
 logger = logging.getLogger(__name__)
 
@@ -156,8 +157,13 @@ class Pi05ViTEncoderSubmodule(NodeSubmodule):
 
         compile=False because warmup() already applies torch.compile to
         forward_batched; _capture_one captures the compiled callable directly.
+
+        Returns nothing off CUDA — graph capture has no equivalent on XPU, and
+        the engine runs this node eagerly there.
         """
         from mstar.engine.cuda_graph_config import BasicBatchedCudaGraphConfig
+        if not supports_cuda_graphs(device):
+            return []
         H = W = self.config.vit_image_size
         num_cameras = self.config.num_cameras
         return [
@@ -201,7 +207,20 @@ class Pi05ViTEncoderSubmodule(NodeSubmodule):
         pixel_values = torch.stack(all_images, dim=0)
         return {"pixel_values": pixel_values}
 
-    @torch.amp.autocast("cuda", enabled=False)
+    def _no_autocast(self):
+        """Context disabling autocast for THIS submodule's device.
+
+        Must be built at call time rather than used as an
+        ``@torch.amp.autocast("cuda", enabled=False)`` decorator: the
+        ``device_type`` a decorator bakes in is fixed at import, and an
+        autocast context for the wrong device is silently inert — on XPU a
+        hardcoded ``"cuda"`` would leave the engine's bf16 autocast active and
+        run SigLIP in bf16.
+        """
+        return torch.amp.autocast(
+            autocast_device_type(self.get_device()), enabled=False
+        )
+
     def forward(
         self,
         graph_walk: str,
@@ -215,15 +234,15 @@ class Pi05ViTEncoderSubmodule(NodeSubmodule):
         # Disable autocast so SigLIP runs in fp32, matching lerobot's
         # to_bfloat16_for_selected_params which keeps vision_tower +
         # multi_modal_projector in float32.
-        pv = pixel_values.flatten(0, 1)
-        features = self.encoder(pv.float())
-        # features: [num_cameras, tokens_per_image, hidden]
-        # Flatten the camera dimension into the token sequence so the LLM sees
-        # a single contiguous sequence of image tokens per request.
-        flat = features.reshape(-1, features.shape[-1])
-        return {"img_emb": [flat]}
+        with self._no_autocast():
+            pv = pixel_values.flatten(0, 1)
+            features = self.encoder(pv.float())
+            # features: [num_cameras, tokens_per_image, hidden]
+            # Flatten the camera dimension into the token sequence so the LLM
+            # sees a single contiguous sequence of image tokens per request.
+            flat = features.reshape(-1, features.shape[-1])
+            return {"img_emb": [flat]}
 
-    @torch.amp.autocast("cuda", enabled=False)
     def forward_batched(
         self,
         graph_walk: str,
@@ -240,19 +259,20 @@ class Pi05ViTEncoderSubmodule(NodeSubmodule):
             Per-request dict: {rid: {"img_emb": [features_for_this_request]}}.
             Each ``img_emb`` tensor has shape (num_cameras * tokens_per_image, hidden_size).
         """
-        bs, num_cameras = pixel_values.shape[:2]
-        # Flatten to (bs * num_cameras, 3, H, W) for the HF encoder.
-        pv = pixel_values.flatten(0, 1)
-        features = self.encoder(pv.float())
-        # features: (bs * num_cameras, tokens_per_image, hidden_size)
-        tokens_per_image, hidden = features.shape[1], features.shape[2]
-        # Reshape to (bs, num_cameras * tokens_per_image, hidden_size) so
-        # each request gets a single contiguous image-token sequence.
-        features = features.reshape(bs, num_cameras * tokens_per_image, hidden)
-        return {
-            rid: {"img_emb": [features[i]]}
-            for i, rid in enumerate(engine_inputs.request_ids)
-        }
+        with self._no_autocast():
+            bs, num_cameras = pixel_values.shape[:2]
+            # Flatten to (bs * num_cameras, 3, H, W) for the HF encoder.
+            pv = pixel_values.flatten(0, 1)
+            features = self.encoder(pv.float())
+            # features: (bs * num_cameras, tokens_per_image, hidden_size)
+            tokens_per_image, hidden = features.shape[1], features.shape[2]
+            # Reshape to (bs, num_cameras * tokens_per_image, hidden_size) so
+            # each request gets a single contiguous image-token sequence.
+            features = features.reshape(bs, num_cameras * tokens_per_image, hidden)
+            return {
+                rid: {"img_emb": [features[i]]}
+                for i, rid in enumerate(engine_inputs.request_ids)
+            }
 
 
 class Pi05LLMSubmodule(ARNodeSubmodule):
@@ -351,7 +371,7 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
         # Lazily allocated on first action Euler step, sized for the largest
         # captured batch. sincos_timestep_embedding fully overwrites this buffer
         # every step, so torch.empty suffices (no zeroing needed).
-        self._fraction: torch.Tensor | None = None
+        self._omega: torch.Tensor | None = None
         self._time_emb_buffer: torch.Tensor | None = None
 
     def to(self, *args, **kwargs):
@@ -391,21 +411,23 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
     ) -> list[str] | None:
         return ["main"]
 
-    def _get_timestep_emb_fraction(self) -> torch.Tensor:
-        if self._fraction is not None:
-            return self._fraction
-        device = self.get_device()
-        dim = self.config.action_hidden_size
-        half = dim // 2
-        # Geometric progression of frequencies between min_period and max_period.
-        # Use float64 for the frequency computation to match the openpi reference;
-        # bf16 has only ~3 digits of precision and rounds higher-frequency
-        # components, which compounds through time_mlp -> adaRMS -> 18 layers.
-        self._fraction = torch.linspace(
-            0.0, 1.0, half, device=device,
-            dtype=torch.float64
-        )
-        return self._fraction
+    def _get_timestep_emb_omega(self) -> torch.Tensor:
+        """Cached angular frequencies for the sincos timestep embedding.
+
+        ``timestep_omega`` does the geometric progression in float64 on the
+        CPU and hands back float32 on-device — the fp64 precision the openpi
+        reference needs, without ever running an fp64 kernel (consumer Intel
+        GPUs report ``has_fp64=0`` and raise on one).
+        """
+        if self._omega is None:
+            self._omega = timestep_omega(
+                self.config.action_hidden_size,
+                min_period=self.config.timestep_min_period,
+                max_period=self.config.timestep_max_period,
+                device=self.get_device(),
+                dtype=torch.float32,
+            )
+        return self._omega
 
     def _get_time_emb_buffer(self, bs: int) -> torch.Tensor:
         """Return a pre-allocated slice of shape (bs, action_hidden_size).
@@ -442,6 +464,10 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
             )
             return []
 
+        # No graph capture off CUDA (XPU has no equivalent), and the packed
+        # prefill config below is FlashInfer-specific besides.
+        if not supports_cuda_graphs(device):
+            return []
         # Visibility check: log the shape that's about to be captured so it's
         # easy to confirm yaml-level Pi05Config overrides (e.g. action_horizon
         # for the DROID variant) flowed all the way through. The values here
@@ -644,7 +670,7 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
             "noisy_actions": cat_noisy,
             "timestep_index": all_ts,
             "seq_lens": seq_lens,
-            "fraction": self._get_timestep_emb_fraction(),
+            "omega": self._get_timestep_emb_omega(),
             "time_emb_buffer": self._get_time_emb_buffer(len(inputs))
         }
 
@@ -717,7 +743,7 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
         request_ids: list[str],
         noisy_actions: torch.Tensor,
         timestep_index: torch.Tensor,
-        fraction: torch.Tensor,
+        omega: torch.Tensor,
         time_emb_buffer: torch.Tensor,
         **kwargs
     ) -> dict[str, NameToTensorList]:
@@ -727,7 +753,7 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
 
         next_actions, next_index = self._euler_step(
             noisy_actions, timestep_index,
-            fraction=fraction,
+            omega=omega,
             time_emb_buffer=time_emb_buffer,
             cache_handle=cache_manager
         )
@@ -762,7 +788,7 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
         self,
         noisy_actions,
         timestep_index,
-        fraction,
+        omega,
         time_emb_buffer,
         cache_handle: BatchedCacheManager,
         **kwargs,
@@ -782,7 +808,7 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
 
         next_actions, next_index = self._euler_step(
             noisy_actions, timestep_index,
-            fraction=fraction,
+            omega=omega,
             time_emb_buffer=time_emb_buffer,
             cache_handle=cache_handle
         )
@@ -802,7 +828,7 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
         self,
         noisy_actions: torch.Tensor,
         timestep_index: torch.Tensor,
-        fraction: torch.Tensor,
+        omega: torch.Tensor,
         time_emb_buffer: torch.Tensor,
         cache_handle: BatchedCacheManager,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -829,7 +855,7 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
         time_emb = sincos_timestep_embedding(
             t,
             dim=config.action_hidden_size,
-            fraction=fraction,
+            omega=omega,
             output_buffer=time_emb_buffer,
             min_period=config.timestep_min_period,
             max_period=config.timestep_max_period,

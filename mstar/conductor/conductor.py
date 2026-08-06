@@ -31,6 +31,7 @@ from mstar.graph.loop_indices import NestedLoopIndices
 from mstar.model.base import ForwardPassArgs, Model, WorkerGraph
 from mstar.profile.format import RxInfo, TxInfo
 from mstar.profile.worker import GraphTimings
+from mstar.utils.device import default_accelerator_type
 from mstar.utils.ipc_format import (
     ConductorMessageType,
     InputSignals,
@@ -215,7 +216,8 @@ class Conductor:
         enable_prof: bool = False,
         log_level: str = "INFO",
         tensor_comm_protocol=CommProtocol.RDMA,
-        tcp_transfer_device=""
+        tcp_transfer_device="",
+        device_type: str | None = None,
     ):
         self.requests: dict[str, RequestData] = {}
         self.model = model
@@ -226,6 +228,10 @@ class Conductor:
         self.enable_prof = enable_prof
         self.tensor_comm_protocol = tensor_comm_protocol
         self.tcp_transfer_device = tcp_transfer_device
+        # Accelerator family the workers run on ("cuda" / "xpu" / "cpu"); each
+        # worker gets ``{device_type}:{rank}``. Defaults to whatever this host
+        # actually has, so an XPU-only box needs no flag.
+        self.device_type = device_type or default_accelerator_type()
 
         self._worker_processes: list[mp.Process] = []
         self.waiting_queue: list[NewRequestConductor] = []
@@ -438,7 +444,7 @@ class Conductor:
                     "model": self.model,
                     "enable_nvtx": self.enable_nvtx,
                     "enable_prof": self.enable_prof,
-                    "device": f"cuda:{rank}",
+                    "device": f"{self.device_type}:{rank}",
                     "log_level": self.log_level,
                     "tensor_comm_protocol": self.tensor_comm_protocol,
                     "tcp_transfer_device": self.tcp_transfer_device

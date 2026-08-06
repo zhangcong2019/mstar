@@ -9,6 +9,8 @@ from typing import Any
 import torch
 from safetensors.torch import safe_open
 
+from mstar.utils.device import safetensors_device
+
 logger = logging.getLogger(__name__)
 
 
@@ -59,8 +61,8 @@ def load_weights_from_file(
     # Temporary per-module state dicts
     state_dicts = [dict() for _ in modules]
 
-    # safetensors can't take cuda:0 etc
-    st_device = "cuda" if str(device).startswith("cuda") else device
+    # safetensors can't take cuda:0 etc (nor xpu at all)
+    st_device = safetensors_device(device)
 
     with safe_open(safetensors_file, framework="pt", device=st_device) as f:
         for k in f.keys():
@@ -297,7 +299,7 @@ def load_weights_from_hf_shards(
         shard_to_hf_keys.setdefault(weight_map[k], []).append(k)
 
     hf_key_to_tensor = {}
-    st_device = "cuda" if str(device).startswith("cuda") else device
+    st_device = safetensors_device(device)
 
     # load in tensors to get {mod_key}
     for shard_file, keys_in_shard in shard_to_hf_keys.items():

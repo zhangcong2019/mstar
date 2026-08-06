@@ -123,6 +123,26 @@ pi05 = [
     "triton",
 ]
 
+# Pi0.5 on Intel XPU. Deliberately omits the two CUDA-only wheels:
+#
+#   * flashinfer-python — replaced at runtime by the ``xpu_sdpa`` attention
+#     backend (mstar/engine/xpu_cache_manager.py); create_cache_manager
+#     substitutes it automatically when the worker device is XPU.
+#   * triton — upstream ``triton`` and Intel's ``triton-xpu`` install into the
+#     SAME ``triton/`` package and overwrite each other's ``_C/libtriton.so``.
+#     Having both leaves ``import triton`` raising
+#     "cannot import name 'intel' from 'triton._C.libtriton'". mstar's Triton
+#     kernels are all optional fast paths behind eager fallbacks, so the XPU
+#     install should carry only ``triton-xpu`` (which comes with the torch XPU
+#     wheels from https://download.pytorch.org/whl/xpu).
+#
+# See docs/installation.rst for the full XPU install.
+pi05_xpu = [
+    "huggingface-hub",
+    "safetensors",
+    "transformers",
+]
+
 vjepa2 = [
     "huggingface-hub",
     "mooncake-transfer-engine",

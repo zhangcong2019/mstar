@@ -3,6 +3,7 @@ names the ``BatchedCacheManager`` subclass ``create_cache_manager``
 instantiates, unknown names are rejected, and the base class is abstract."""
 
 import pytest
+import torch
 
 from mstar.engine.cache_manager import (
     ATTENTION_BACKENDS,
@@ -78,3 +79,34 @@ def test_base_class_is_abstract():
 
 def test_registry_names():
     assert set(ATTENTION_BACKENDS) == {"flashinfer", "dense_gen"}
+
+
+def test_sdpa_backend_selected_by_name():
+    from mstar.engine.xpu_cache_manager import XPUSDPACacheManager
+
+    assert type(_make(_cfg("xpu_sdpa"))) is XPUSDPACacheManager
+
+
+def test_xpu_device_substitutes_sdpa_for_flashinfer():
+    """FlashInfer is CUDA-only, so an XPU device overrides the configured
+    (default) backend rather than failing at the first attention call."""
+    from mstar.engine.xpu_cache_manager import XPUSDPACacheManager
+
+    if not (hasattr(torch, "xpu") and torch.xpu.is_available()):
+        pytest.skip("needs XPU")
+    cm = create_cache_manager(
+        request_ids=["r0"],
+        active_labels_per_request={"r0": "main"},
+        kv_cache=None,
+        alloc_manager=None,
+        buffer_manager=None,
+        kv_cache_config=_cfg(),  # default: "flashinfer"
+        device="xpu:0",
+    )
+    assert type(cm) is XPUSDPACacheManager
+
+
+def test_cpu_device_does_not_substitute():
+    """``cpu`` is a test placeholder, not a serving target — leave it alone so
+    backend-selection tests keep testing selection."""
+    assert type(_make(_cfg())) is FlashInferCacheManager

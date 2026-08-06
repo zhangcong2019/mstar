@@ -68,8 +68,12 @@ Model families and some output formats need extra packages, exposed as pip *extr
      - Orpheus TTS runtime: ``transformers``, ``flashinfer-python``, ``safetensors``,
        ``einops``, ``huggingface-hub``, ``mooncake-transfer-engine``.
    * - ``.[pi05]``
-     - Pi0.5 runtime: ``transformers``, ``flashinfer-python``, ``safetensors``,
+     - Pi0.5 runtime on NVIDIA: ``transformers``, ``flashinfer-python``, ``safetensors``,
        ``triton``, ``huggingface-hub``, ``mooncake-transfer-engine``.
+   * - ``.[pi05_xpu]``
+     - Pi0.5 runtime on **Intel XPU**: ``transformers``, ``safetensors``,
+       ``huggingface-hub``. Deliberately omits ``flashinfer-python`` and ``triton``
+       — see `Intel XPU (Arc / Data Center GPU)`_.
    * - ``.[vjepa2]`` / ``.[vjepa2_ac]``
      - V-JEPA 2 runtime: ``safetensors``, ``torchcodec``, ``huggingface-hub``,
        ``mooncake-transfer-engine`` (``vjepa2_ac`` also adds ``flashinfer-python``).
@@ -123,6 +127,67 @@ The GPU model families depend on:
 Apart from ``flash-attn``, these are installed by the extras above. Your installed ``torch``
 must match your system CUDA toolkit — ``--torch-backend=auto`` handles that for you (next
 section).
+
+Intel XPU (Arc / Data Center GPU)
+---------------------------------
+
+Pi0.5 runs on Intel GPUs through ``torch.xpu``. Install the XPU torch wheels first, then
+mstar with the ``pi05_xpu`` extra:
+
+.. code-block:: bash
+
+   uv pip install --index-url https://download.pytorch.org/whl/xpu \
+       torch torchvision torchaudio
+   uv pip install -e ".[pi05_xpu]"
+
+Then serve with ``--device xpu`` (worker *N* runs on ``xpu:N``):
+
+.. code-block:: bash
+
+   mstar serve pi05 --device xpu --tensor-comm-protocol SHM
+
+Omit ``--device`` and mstar picks whatever accelerator the host has, so on an XPU-only
+box the flag is optional.
+
+.. warning::
+
+   **Do not install the ``pi05`` / ``all`` extras on an XPU box.** They pull upstream
+   ``triton``, which installs into the *same* ``triton/`` package as Intel's
+   ``triton-xpu`` (shipped with the XPU torch wheels) and overwrites its
+   ``_C/libtriton.so``. Any later ``import triton`` — including the one PyTorch does
+   during startup — then fails with::
+
+      ImportError: cannot import name 'intel' from 'triton._C.libtriton'
+
+   If you hit this, drop the conflicting wheel and restore Intel's:
+
+   .. code-block:: bash
+
+      uv pip uninstall triton
+      uv pip install --force-reinstall --no-deps \
+          --index-url https://download.pytorch.org/whl/xpu triton-xpu
+
+   mstar's Triton kernels (``adarms_norm``, the fused MoE, Pi0.5's image
+   normalization) are all optional fast paths guarded by ``is_cuda`` checks with eager
+   PyTorch fallbacks, so nothing is lost by not having upstream ``triton``.
+
+What differs from the CUDA path
+   * **Attention** — FlashInfer is CUDA-only. ``create_cache_manager`` substitutes the
+     ``xpu_sdpa`` backend (``mstar/engine/xpu_cache_manager.py``), which runs the same
+     paged KV cache through ``torch.nn.functional.scaled_dot_product_attention``. RoPE
+     likewise falls back to ``mstar/utils/rope_torch.py``.
+   * **CUDA graphs** — no XPU equivalent; capture is skipped and nodes run eagerly.
+   * **Performance** — correct but slower than the CUDA path: no graph capture, no
+     fused attention kernel, no stream/event overlap in the worker.
+   * **Not supported** — disaggregated KV transfer (CUDA IPC) and multi-worker RDMA.
+
+.. note::
+
+   Consumer Intel GPUs (Arc A-series, Battlemage) report ``has_fp64=0`` and raise on any
+   float64 kernel. mstar keeps the few fp64-sensitive setup computations on the CPU
+   (e.g. Pi0.5's sincos timestep basis, see
+   ``mstar/model/pi05/components/flow_matching.py``), so this is handled — but it is a
+   trap worth knowing about when adding new models.
 
 flash-attn (Qwen3-Omni)
 -----------------------

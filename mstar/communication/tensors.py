@@ -23,6 +23,7 @@ import torch
 
 from mstar.communication.communicator import BaseCommunicator, CommProtocol
 from mstar.graph.base import GraphEdge, NodeAndGraphWalk, TensorPointerInfo
+from mstar.utils.device import device_module
 from mstar.utils.ipc_format import TensorReceived, WorkerMessage, WorkerMessageType
 
 logger = logging.getLogger(__name__)
@@ -175,10 +176,15 @@ class AsyncMooncakeReader:
         self.max_batch_size = max_batch_size
         self._executor = ThreadPoolExecutor(max_workers=max_workers)
         self._pending: list[Future] = []
-        if device != "cpu":
-            self._copy_stream = torch.cuda.Stream(device=device)
+        # torch.xpu mirrors torch.cuda's stream/event API, so resolve the
+        # module from the device rather than assuming CUDA. None means CPU —
+        # there is no async copy to order against, so no stream is made and
+        # ``submit`` runs the read inline.
+        self._dev_mod = device_module(device)
+        if self._dev_mod is not None:
+            self._copy_stream = self._dev_mod.Stream(device=device)
         else:
-            self._copy_stream = torch.cuda.Stream()
+            self._copy_stream = None
 
     def submit(self, read_info: list[TransferReadInfo]) -> Future:
         """Non-blocking: enqueue a batch of READs.
@@ -188,17 +194,24 @@ class AsyncMooncakeReader:
         """
         if not read_info:
             return
-        event = torch.cuda.current_stream().record_event()
+        event = (
+            self._dev_mod.current_stream().record_event()
+            if self._dev_mod is not None else None
+        )
         future = self._executor.submit(self._do_read, read_info, event)
         self._pending.append(future)
         # Prune completed futures to avoid unbounded growth
         self._pending = [f for f in self._pending if not f.done()]
         return future
 
-    def _do_read(self, read_info: list["TransferReadInfo"], event: torch.cuda.Event):
-        """Worker thread: wait for GPU data via CUDA event, then PUT."""
-        self._copy_stream.wait_event(event)
-        self._copy_stream.synchronize()
+    def _do_read(self, read_info: list["TransferReadInfo"], event):
+        """Worker thread: wait for the device event, then PUT.
+
+        ``event`` is None on CPU, where the data is already host-visible.
+        """
+        if self._copy_stream is not None:
+            self._copy_stream.wait_event(event)
+            self._copy_stream.synchronize()
 
         start_time = time.perf_counter()
 

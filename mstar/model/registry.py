@@ -23,6 +23,56 @@ MODEL_REGISTRY: dict[str, type[Model]] = {
     "vjepa2_ac": VJepa2ACModel,
     "whisper_large": WhisperModel,
 }
+"""Name -> model class lookup.
+
+Model classes are imported **lazily**, on first lookup of their name. Eagerly
+importing all of them here meant serving any one model dragged in every other
+model's dependency stack, and a hard dependency of one family became a hard
+dependency of the whole package. Concretely: Qwen3-Omni's talker does a
+module-level ``import flashinfer``, and FlashInfer runs
+``torch.cuda.get_device_properties(0)`` at import time — so ``mstar serve
+pi05`` on a non-CUDA host died with "Torch not compiled with CUDA enabled"
+before it read a single line of config.
+
+The lazy map keeps the mapping's public shape (``in``, ``keys()``, indexing
+returns the class), so callers don't change.
+"""
+
+from collections.abc import Mapping
+from importlib import import_module
+
+from mstar.model.base import Model
+
+# name -> "module path:class name". Values are resolved on first access.
+_MODEL_PATHS: dict[str, str] = {
+    "bagel": "mstar.model.bagel.bagel_model:BagelModel",
+    "cosmos3": "mstar.model.cosmos3.cosmos3_model:Cosmos3Model",
+    "cosmos3_super": "mstar.model.cosmos3.cosmos3_model:Cosmos3Model",
+    "higgs_audio": "mstar.model.higgs_audio.higgs_audio_model:HiggsAudioModel",
+    "orpheus": "mstar.model.orpheus.orpheus_model:OrpheusModel",
+    "pi05": "mstar.model.pi05.pi05_model:Pi05Model",
+    "qwen3_omni": "mstar.model.qwen3_omni.qwen3_omni_model:Qwen3OmniModel",
+    "vjepa2": "mstar.model.vjepa2.vjepa2_model:VJepa2Model",
+    "vjepa2_ac": "mstar.model.vjepa2.vjepa2_model:VJepa2ACModel",
+    "whisper_large": "mstar.model.whisper.whisper_model:WhisperModel",
+}
+
+
+class _LazyModelRegistry(Mapping):
+    """Read-only ``name -> class`` mapping that imports on ``__getitem__``."""
+
+    def __getitem__(self, name: str) -> type[Model]:
+        module_path, _, class_name = _MODEL_PATHS[name].partition(":")
+        return getattr(import_module(module_path), class_name)
+
+    def __iter__(self):
+        return iter(_MODEL_PATHS)
+
+    def __len__(self) -> int:
+        return len(_MODEL_PATHS)
+
+
+MODEL_REGISTRY: Mapping[str, type[Model]] = _LazyModelRegistry()
 
 HF_MODELS: dict[str, dict] = {
     "bagel": {"model_path_hf": "ByteDance-Seed/BAGEL-7B-MoT"},

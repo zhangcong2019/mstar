@@ -4,6 +4,18 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from mstar.utils.device import default_accelerator_type, device_module
+
+
+def _collective_backend() -> str:
+    """Collective backend matching the host's accelerator.
+
+    NCCL is NVIDIA-only; Intel XPU uses oneCCL, exposed by torch as ``xccl``.
+    Anything else (CPU) falls back to gloo. Only reached when some worker in
+    the run participates in TP/SP — single-worker runs return before this.
+    """
+    return {"cuda": "nccl", "xpu": "xccl"}.get(default_accelerator_type(), "gloo")
+
 
 class CommGroup:
     """A communication group over one axis of the worker device mesh.
@@ -229,12 +241,18 @@ class WorkerParallelGroups:
         every rank — members keep the returned handle, non-members
         discard it.
         """
-        torch.cuda.set_device(self.global_rank)
+        # Pin this process to its accelerator before anything allocates.
+        # Resolved from the host's accelerator family rather than hardcoded to
+        # CUDA — torch.xpu mirrors the same API, and on a CPU-only or XPU host
+        # torch.cuda.set_device raises "Torch not compiled with CUDA enabled".
+        dev_mod = device_module(f"{default_accelerator_type()}:{self.global_rank}")
+        if dev_mod is not None:
+            dev_mod.set_device(self.global_rank)
         if not self.any_parallelism:
             return
 
         dist.init_process_group(
-            backend="nccl",
+            backend=_collective_backend(),
             init_method=init_method,
             world_size=self.num_workers,
             rank=self.global_rank,

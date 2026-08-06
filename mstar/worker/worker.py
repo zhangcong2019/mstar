@@ -27,6 +27,7 @@ from mstar.graph.loop_indices import NestedLoopIndices
 from mstar.model.base import Model, WorkerGraph
 from mstar.profile.worker import WorkerProfileInfo
 from mstar.streaming.stream_buffer import StreamBuffer
+from mstar.utils.device import device_module
 from mstar.utils.ipc_format import (
     ConductorMessage,
     ConductorMessageType,
@@ -142,8 +143,9 @@ class Worker:
         self.enable_prof = enable_prof
         self.profile_info = WorkerProfileInfo()
 
-        if self.device.type == "cuda" and self.device.index is not None:
-            torch.cuda.set_device(self.device)
+        dev_mod = device_module(self.device)
+        if dev_mod is not None and self.device.index is not None:
+            dev_mod.set_device(self.device)
 
         # ``dist_init_method`` is normally provided by the conductor — it
         # picks a free TCP port at startup so multiple ``mstar`` runs on
@@ -1169,8 +1171,9 @@ class Worker:
         lives on a non-zero device, work issued from an unpinned thread
         lands on device 0's stream, unordered with the real compute.
         """
-        if self.device.type == "cuda" and self.device.index is not None:
-            torch.cuda.set_device(self.device)
+        dev_mod = device_module(self.device)
+        if dev_mod is not None and self.device.index is not None:
+            dev_mod.set_device(self.device)
 
     def _execute_on_gpu_thread(
         self,

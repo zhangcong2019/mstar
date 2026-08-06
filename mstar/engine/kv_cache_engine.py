@@ -36,6 +36,7 @@ from mstar.engine.kv_store import (
     TransferEngineInfo,
 )
 from mstar.model.submodule_base import ARNodeInputs, ARNodeSubmodule, ModelInputsFromEngine
+from mstar.utils.device import autocast_device_type
 from mstar.utils.profiler import range_pop, range_push
 from mstar.utils.sampling import Sampler, SamplingConfig
 
@@ -839,7 +840,8 @@ class KVCacheEngine(BaseEngine):
             try:
                 with torch.no_grad():
                     with torch.amp.autocast(
-                        "cuda", enabled=True, dtype=autocast_dtype
+                        autocast_device_type(self.device),
+                        enabled=True, dtype=autocast_dtype,
                     ):
                         return super().execute_batch(batch)
             except AllocationFailedError as err:

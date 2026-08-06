@@ -12,7 +12,9 @@ from mstar.engine.kv_store import (
     KVRequestState,
     PagedAllocationManager,
 )
+from mstar.utils.device import autocast_device_type
 from mstar.utils.flashinfer_utils import FlashInferDecodeWrapper, FlashInferPrefillWrapper
+from mstar.utils.rope_torch import apply_llama31_rope_pos_ids, apply_rope_pos_ids
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +62,35 @@ def build_paged_indptrs(
         paged_kv_indices=torch.tensor(all_pages, dtype=torch.int32),
         paged_kv_last_page_len=torch.tensor(last_page_lens, dtype=torch.int32),
     )
+
+
+class PagedAllocIndex(NamedTuple):
+    """Result of allocating pages for one planned step and describing the
+    resulting page table, as plain Python lists.
+
+    Everything is host-side on purpose: the FlashInfer wrapper's ``plan()``
+    does ``indptr.to("cpu")`` internally, so building these on device would
+    force a synchronous D→H (see ``_plan_attention_impl``). Backends convert
+    to tensors themselves.
+
+    Fields mirror the FlashInfer index-tensor contract:
+      * ``qo_indptr``: length ``n_req + 1``, prefix sums of the NEW token
+        counts (``seq_lens``).
+      * ``paged_kv_indptr`` / ``paged_kv_indices``: CSR page table AFTER the
+        append.
+      * ``paged_kv_last_page_len``: fill of each request's final page.
+      * ``kv_lens``: total context length per request after the append
+        (``state.seq_len + seq_lens[i]``).
+      * ``kv_cache_locations``: ``[page, offset]`` per request, populated only
+        when every request appends exactly one token (the decode fast path);
+        empty otherwise.
+    """
+    qo_indptr: list[int]
+    paged_kv_indptr: list[int]
+    paged_kv_indices: list[int]
+    paged_kv_last_page_len: list[int]
+    kv_lens: list[int]
+    kv_cache_locations: list[list[int]]
 
 
 class PlanCacheKey(NamedTuple):
@@ -123,6 +154,10 @@ class _PlanState:
     # segment over its contiguous frozen prefix. None on paged plans, which
     # keep the FlashInfer path. See DenseGenCacheManager._build_dense_gen_plan.
     dense_gen: dict | None = None
+    # Set when XPUSDPACacheManager planned this label: the token→page write map
+    # plus per-request page tables / kv lengths that its SDPA path gathers over.
+    # None on FlashInfer plans. See XPUSDPACacheManager._SDPAPlan.
+    sdpa: "object | None" = None
 
 
 class WorkspaceBufferManager:
@@ -272,6 +307,88 @@ class BatchedCacheManager(ABC):
         if ps is None or ps.wrapper is None:
             return None
         return getattr(ps.wrapper, "_qo_indptr_buf", None)
+
+    @torch.compiler.disable
+    def _alloc_and_index(
+        self,
+        seq_lens: list[int],
+        label: str,
+        request_ids: list[str] | None = None,
+    ) -> PagedAllocIndex:
+        """Grow each request's page table to fit ``seq_lens`` new tokens and
+        return the resulting index lists.
+
+        Pure Python arithmetic on purpose. The earlier implementation launched
+        4-5 tiny GPU kernels per request (arange, tensor(page_indices),
+        indexing, mod) to build per-token bookkeeping that had no reader; all
+        any backend needs is the page table, so it is cheaper to accumulate on
+        the host and do one H2D per tensor.
+
+        ``request_ids`` defaults to ``self.request_ids``; the batched-CFG paths
+        call this once per label over the same request list.
+        """
+        page_size = self.kv_cache_config.page_size
+        rids = self.request_ids if request_ids is None else request_ids
+
+        qo_indptr = [0]
+        kv_indptr = [0]
+        page_indices: list[int] = []
+        last_page_lens: list[int] = []
+        kv_lens: list[int] = []
+        locations: list[list[int]] = []
+
+        for i, rid in enumerate(rids):
+            state = self._get_state(rid, label)
+            sl = seq_lens[i]
+            total_len = state.seq_len + sl
+
+            self.alloc_manager.alloc(rid, label=label, seq_len=total_len)
+
+            qo_indptr.append(qo_indptr[-1] + sl)
+            page_indices.extend(state.page_indices)
+            kv_indptr.append(kv_indptr[-1] + len(state.page_indices))
+
+            last_page_len = total_len % page_size or page_size
+            last_page_lens.append(last_page_len)
+            kv_lens.append(total_len)
+            if sl == 1:
+                locations.append([state.page_indices[-1], last_page_len - 1])
+
+        return PagedAllocIndex(
+            qo_indptr=qo_indptr,
+            paged_kv_indptr=kv_indptr,
+            paged_kv_indices=page_indices,
+            paged_kv_last_page_len=last_page_lens,
+            kv_lens=kv_lens,
+            kv_cache_locations=locations,
+        )
+
+    @torch.compiler.disable
+    def _alloc_and_index_multi(
+        self,
+        labels: list[str],
+        seq_lens: dict[str, list[int]],
+    ) -> tuple[PagedAllocIndex, list[int]]:
+        """``_alloc_and_index`` across several labels, concatenated.
+
+        Each (label, request) pair becomes one entry in the combined batch, in
+        ``labels`` order — the ordering downstream attention indexes by. Returns
+        the merged index plus the flat per-entry new-token counts.
+        """
+        merged = PagedAllocIndex([0], [0], [], [], [], [])
+        flat_seq_lens: list[int] = []
+        for label in labels:
+            part = self._alloc_and_index(seq_lens[label], label)
+            # indptrs are prefix sums: re-base each part onto the running total.
+            merged.qo_indptr.extend(x + merged.qo_indptr[-1] for x in part.qo_indptr[1:])
+            merged.paged_kv_indptr.extend(
+                x + merged.paged_kv_indptr[-1] for x in part.paged_kv_indptr[1:]
+            )
+            merged.paged_kv_indices.extend(part.paged_kv_indices)
+            merged.paged_kv_last_page_len.extend(part.paged_kv_last_page_len)
+            merged.kv_lens.extend(part.kv_lens)
+            flat_seq_lens.extend(seq_lens[label])
+        return merged, flat_seq_lens
 
     @abstractmethod
     def plan_attention(
@@ -499,10 +616,12 @@ class BatchedCacheManager(ABC):
 
         orig_dtype = q.dtype
 
+        autocast_type = autocast_device_type(self.device)
+
         if rope_dtype is not None:
             q, k = q.to(rope_dtype), k.to(rope_dtype)
-        elif torch.is_autocast_enabled():
-            dtype = torch.get_autocast_gpu_dtype()
+        elif torch.is_autocast_enabled(autocast_type):
+            dtype = torch.get_autocast_dtype(autocast_type)
             q, k = q.to(dtype), k.to(dtype)
         elif q.dtype == torch.float32:
             dtype = torch.bfloat16
@@ -512,6 +631,22 @@ class BatchedCacheManager(ABC):
         for key, value in kwargs.items():
             if key in ['low_freq_factor', 'high_freq_factor', 'old_context_len']:
                 llama31_params[key] = value
+
+        if autocast_type != "cuda":
+            # No FlashInfer off CUDA — use the pure-torch kernel. It returns
+            # new tensors rather than mutating in place; every caller reads
+            # the return value (see ParallelAttention._apply_rope), so the
+            # in-place-vs-functional difference is not observable.
+            rope_fn = apply_llama31_rope_pos_ids if llama31_params else apply_rope_pos_ids
+            q, k = rope_fn(
+                q, k, ps.pos_ids,
+                rotary_dim=rotary_dim,
+                interleave=interleave,
+                rope_scale=rope_scale,
+                rope_theta=rope_theta,
+                **llama31_params,
+            )
+            return q.to(orig_dtype), k.to(orig_dtype)
 
         import flashinfer
 
@@ -765,42 +900,18 @@ class FlashInferCacheManager(BatchedCacheManager):
         num_qo_heads = cfg.num_qo_heads
         device = self.device
 
-        # CPU-side accumulation. The old implementation launched 4-5 tiny GPU
-        # kernels per request (arange, tensor(state.page_indices), indexing,
-        # mod) to build page_indices/page_offsets/token_offsets — all of which
-        # turn out to be unused bookkeeping (grep: no reader in the codebase).
-        # We only need the four int32 tensors the FlashInfer wrapper consumes,
-        # so do the arithmetic in pure Python and send them over in one H2D
-        # each.
         if self.enable_nvtx:
             range_push("cache.plan_attention.build_lists", synchronize=False)
         try:
-            qo_indptr_list = [0]
-            kv_indptr_list = [0]
-            all_page_indices = []
-            kv_last_page_lens = []
-            kv_cache_locations_list = []
-
-            for i, rid in enumerate(self.request_ids):
-                state = self._get_state(rid, effective_label)
-                sl = seq_lens[i]
-                total_len = state.seq_len + sl
-
-                self.alloc_manager.alloc(
-                    rid, label=effective_label, seq_len=total_len
-                )
-
-                qo_indptr_list.append(qo_indptr_list[-1] + sl)
-                all_page_indices.extend(state.page_indices)
-                kv_indptr_list.append(kv_indptr_list[-1] + len(state.page_indices))
-
-                last_page_len = total_len % page_size or page_size
-                kv_last_page_lens.append(last_page_len)
-                if sl == 1:
-                    kv_cache_locations_list.append([state.page_indices[-1], last_page_len - 1])
+            alloc = self._alloc_and_index(seq_lens, effective_label)
         finally:
             if self.enable_nvtx:
                 range_pop(synchronize=False)
+        qo_indptr_list = alloc.qo_indptr
+        kv_indptr_list = alloc.paged_kv_indptr
+        all_page_indices = alloc.paged_kv_indices
+        kv_last_page_lens = alloc.paged_kv_last_page_len
+        kv_cache_locations_list = alloc.kv_cache_locations
 
         # Build batched FlashInfer index tensors on CPU so wrapper.plan()
         # doesn't trigger a synchronous D→H inside its body. FlashInfer
@@ -930,29 +1041,11 @@ class FlashInferCacheManager(BatchedCacheManager):
         device = self.device
 
         # CPU-side accumulation (see plan_attention for the same pattern).
-        qo_indptr_list = [0]
-        kv_indptr_list = [0]
-        all_page_indices = []
-        kv_last_page_lens = []
-        combined_seq_lens = []
-
-        for label in labels:
-            for i, rid in enumerate(self.request_ids):
-                state = self._get_state(rid, label)
-                sl = seq_lens[label][i]
-                total_len = state.seq_len + sl
-
-                self.alloc_manager.alloc(rid, label=label, seq_len=total_len)
-
-                qo_indptr_list.append(qo_indptr_list[-1] + sl)
-                all_page_indices.extend(state.page_indices)
-                kv_indptr_list.append(
-                    kv_indptr_list[-1] + len(state.page_indices)
-                )
-
-                last_page_len = total_len % page_size or page_size
-                kv_last_page_lens.append(last_page_len)
-                combined_seq_lens.append(sl)
+        alloc, combined_seq_lens = self._alloc_and_index_multi(labels, seq_lens)
+        qo_indptr_list = alloc.qo_indptr
+        kv_indptr_list = alloc.paged_kv_indptr
+        all_page_indices = alloc.paged_kv_indices
+        kv_last_page_lens = alloc.paged_kv_last_page_len
 
         # CPU tensors — see comment in ``plan_attention`` above. FlashInfer
         # async-H2Ds these inside ``plan()``; passing GPU tensors would
@@ -1487,10 +1580,27 @@ class DenseGenCacheManager(FlashInferCacheManager):
 
 
 # Backend registry: KVCacheConfig.attention_backend names one of these.
+# ``xpu_sdpa`` is resolved lazily by ``_resolve_backend`` — it lives in
+# mstar.engine.xpu_cache_manager, which imports from this module.
 ATTENTION_BACKENDS: dict[str, type[BatchedCacheManager]] = {
     "flashinfer": FlashInferCacheManager,
     "dense_gen": DenseGenCacheManager,
 }
+
+SDPA_BACKEND_NAME = "xpu_sdpa"
+
+
+def _resolve_backend(name: str) -> type[BatchedCacheManager]:
+    if name == SDPA_BACKEND_NAME:
+        from mstar.engine.xpu_cache_manager import XPUSDPACacheManager
+        return XPUSDPACacheManager
+    backend_cls = ATTENTION_BACKENDS.get(name)
+    if backend_cls is None:
+        raise ValueError(
+            f"Unknown attention backend {name!r}; available: "
+            f"{sorted([*ATTENTION_BACKENDS, SDPA_BACKEND_NAME])}"
+        )
+    return backend_cls
 
 
 @functools.cache
@@ -1504,6 +1614,17 @@ def _fa3_unavailable_reason() -> str | None:
     except Exception as exc:  # noqa: BLE001
         return f"{type(exc).__name__}: {exc}"
     return None
+
+
+@functools.cache
+def _warn_sdpa_fallback(requested: str, device: str) -> None:
+    if requested == SDPA_BACKEND_NAME:
+        return
+    logger.info(
+        "Attention backend %r is CUDA-only; using %r (torch SDPA over the same "
+        "paged KV cache) on device %s.",
+        requested, SDPA_BACKEND_NAME, device,
+    )
 
 
 @functools.cache
@@ -1525,13 +1646,24 @@ def create_cache_manager(
     A dense-gen backend needs the FlashAttention-3 kernel; when that is not
     importable it degrades to the paged ``flashinfer`` backend (one warning
     per process) so serving works on environments without a matching
-    ``fa3-fwd`` wheel."""
-    backend_cls = ATTENTION_BACKENDS.get(kv_cache_config.attention_backend)
-    if backend_cls is None:
-        raise ValueError(
-            f"Unknown attention backend {kv_cache_config.attention_backend!r}; "
-            f"available: {sorted(ATTENTION_BACKENDS)}"
+    ``fa3-fwd`` wheel.
+
+    Both FlashInfer-based backends are CUDA-only, so on XPU the configured
+    backend is replaced by the SDPA one. The config default is
+    ``"flashinfer"``; requiring every Intel deployment to override it in YAML
+    would be noise. ``"cpu"`` is deliberately NOT substituted — it is only
+    ever a placeholder in tests, never a serving target, and honouring the
+    configured name there keeps backend-selection tests meaningful."""
+    device = kwargs.get("device")
+    if device is not None and torch.device(device).type == "xpu":
+        _warn_sdpa_fallback(
+            kv_cache_config.attention_backend, str(device),
         )
+        return _resolve_backend(SDPA_BACKEND_NAME)(
+            kv_cache_config=kv_cache_config, **kwargs
+        )
+
+    backend_cls = _resolve_backend(kv_cache_config.attention_backend)
     if issubclass(backend_cls, DenseGenCacheManager):
         reason = _fa3_unavailable_reason()
         if reason is not None:

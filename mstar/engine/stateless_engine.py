@@ -33,6 +33,7 @@ from mstar.model.submodule_base import (
     NodeInputs,
     NodeSubmodule,
 )
+from mstar.utils.device import autocast_device_type
 from mstar.utils.profiler import range_pop, range_push
 
 logger = logging.getLogger(__name__)
@@ -309,7 +310,7 @@ class StatelessEngine(BaseEngine):
         if dtype is not None:
             return _ComposedContext(
                 torch.amp.autocast(
-                    "cuda", enabled=True, dtype=dtype
+                    autocast_device_type(self.device), enabled=True, dtype=dtype
                 ),
                 torch.no_grad(),
             )

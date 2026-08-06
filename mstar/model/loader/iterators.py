@@ -12,13 +12,16 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
+from mstar.utils.device import safetensors_device
+
 
 def _resolve_safetensors_device(device: torch.device | str) -> str:
     """safetensors accepts ``"cuda"`` (no index) and ``"cpu"`` only —
-    not ``"cuda:0"``. Map our device strings to its conventions.
+    not ``"cuda:0"``, and not ``"xpu"``. Map our device strings to its
+    conventions; non-CUDA accelerators load to host memory and the caller
+    transfers.
     """
-    s = str(device)
-    return "cuda" if s.startswith("cuda") else s
+    return safetensors_device(device)
 
 
 def iter_safetensors_file(

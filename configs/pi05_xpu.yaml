@@ -1,0 +1,35 @@
+# Pi0.5 on a single Intel XPU (tested on Arc A770, 15.1 GiB).
+#
+# Identical to configs/pi05.yaml apart from the KV pool. Serve with:
+#   mstar serve pi05 --config configs/pi05_xpu.yaml --device xpu \
+#       --tensor-comm-protocol SHM
+#
+# Attention runs through the xpu_sdpa backend (FlashInfer is CUDA-only) and
+# CUDA-graph capture is skipped; both are selected automatically from the
+# device type. See docs/installation.rst, "Intel XPU".
+model: "pi05"
+max_seq_len: 2048
+
+# The default pool (2048 pages x 128 tokens) pre-allocates 4.5 GiB of paged
+# K/V — fine on an 80 GB card, fatal here: Pi0.5's weights already take
+# ~7.3 GiB (SigLIP stays fp32, the two Gemma experts are bf16), so the default
+# OOMs during KV allocation.
+#
+# Sizing: one page costs num_layers(18) x 2 x page_size(128) x num_kv_heads(1)
+# x head_dim(256) x 2 B = 2.25 MiB. 256 pages is 576 MiB and holds 32768
+# tokens — ~16 concurrent requests at the full 2048-token max_seq_len, and far
+# more in practice (a typical request with 3 cameras is ~400 tokens). Raise
+# this if you need more concurrency and have the headroom.
+kv_cache:
+  max_num_pages: 256
+
+node_groups:
+  - node_names:
+      - vit_encoder
+    ranks:
+      - 0
+
+  - node_names:
+      - LLM
+    ranks:
+      - 0

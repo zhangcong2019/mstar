@@ -18,8 +18,10 @@ The Triton kernel avoids materialising a CPU-visible boolean by
 keeping the "needs_rescale" predicate entirely in registers and
 using tl.where to select between the two outcomes per element.
 
-Falls back to the original sync-based path on CPU tensors or when
-Triton is not installed.
+On accelerators without a Triton kernel (Intel XPU) the same decision is
+made with ``torch.where`` over device-resident min/max scalars — one extra
+kernel launch, but still zero CPU transfers. CPU tensors take the plain
+sync-based branch, where the transfer costs nothing.
 """
 
 import torch
@@ -73,8 +75,10 @@ def normalize_float_images(images: torch.Tensor) -> torch.Tensor:
     never surface to the CPU.
 
     Args:
-        images: float32 tensor on CUDA, any shape (typically
-                (num_cameras, 3, H, W)).
+        images: float32 tensor on any device, any shape (typically
+                (num_cameras, 3, H, W)). CUDA uses the Triton kernel; other
+                accelerators use an equivalent sync-free torch path; CPU uses
+                the plain branch.
 
     Returns:
         float32 tensor, same shape and device. Pixels in [0,1] are
@@ -83,13 +87,23 @@ def normalize_float_images(images: torch.Tensor) -> torch.Tensor:
     if images.numel() == 0:
         return images
 
-    if not _TRITON_AVAILABLE or not images.is_cuda:
-        # CPU path or no Triton: fall back to the original sync-based code.
+    if images.device.type == "cpu":
+        # No transfer to avoid on CPU — the branch is free.
         img_min = float(images.min())
         img_max = float(images.max())
         if img_min >= -1e-4 and img_max <= 1.0 + 1e-4:
             images = images * 2.0 - 1.0
         return images
+
+    if not _TRITON_AVAILABLE or not images.is_cuda:
+        # Accelerator without the Triton kernel (Intel XPU). Reproduce the
+        # kernel's semantics in stock PyTorch: the predicate stays a device
+        # scalar and torch.where selects per element, so this is still
+        # sync-free — the one thing that matters here, since the caller runs
+        # per camera stack on the request's critical path.
+        flat = images.contiguous().view(-1)
+        needs_rescale = (flat.min() >= -1e-4) & (flat.max() <= 1.0 + 1e-4)
+        return torch.where(needs_rescale, images * 2.0 - 1.0, images)
 
     flat = images.contiguous().view(-1)
     img_min = flat.min()   # GPU scalar tensor — no CPU transfer

@@ -356,16 +356,13 @@ class CudaIpcKVTransferEngine(KVTransferEngine):
         self, kv_cache: torch.Tensor,
         max_workers=3
     ):
-        storage = kv_cache.untyped_storage()
-        cuda_share = storage._share_cuda_()
-        self._transfer_info = CudaIpcKVTransferInfo(
-            cuda_share=cuda_share,
-            size=kv_cache.size(),
-            stride=kv_cache.stride(),
-            offset=kv_cache.storage_offset(),
-            dtype=str(kv_cache.dtype),
-            requires_grad=kv_cache.requires_grad
-        )
+        # The IPC handle is built lazily. ``_share_cuda_()`` exists only on
+        # CUDA storage, and this engine is constructed for every local-transport
+        # worker — including single-worker runs on non-CUDA devices (Intel XPU)
+        # that never share a KV cache with anyone. Deferring keeps startup
+        # working there and moves the failure to the one call that genuinely
+        # needs CUDA IPC.
+        self._transfer_info: CudaIpcKVTransferInfo | None = None
         self._device = kv_cache.device
         self._kv_cache = kv_cache
 
@@ -373,6 +370,22 @@ class CudaIpcKVTransferEngine(KVTransferEngine):
         self._executor = ThreadPoolExecutor(max_workers=max_workers)
 
     def get_kv_transfer_info(self) -> CudaIpcKVTransferInfo:
+        if self._transfer_info is None:
+            if self._device.type != "cuda":
+                raise RuntimeError(
+                    "CUDA IPC KV-cache sharing requires a CUDA KV cache; this "
+                    f"one is on {self._device}. Disaggregated KV transfer is "
+                    "not supported on this device."
+                )
+            kv_cache = self._kv_cache
+            self._transfer_info = CudaIpcKVTransferInfo(
+                cuda_share=kv_cache.untyped_storage()._share_cuda_(),
+                size=kv_cache.size(),
+                stride=kv_cache.stride(),
+                offset=kv_cache.storage_offset(),
+                dtype=str(kv_cache.dtype),
+                requires_grad=kv_cache.requires_grad,
+            )
         return self._transfer_info
 
     def read_batched_async(
@@ -636,7 +649,11 @@ class PagedAllocationManager:
 
     def get_per_label_seq_info(self, request_id: str):
         per_label_seq_info: dict[str, SequenceInfo] = {}
-        transfer_info = self._kv_transfer_engine.get_kv_transfer_info()
+        transfer_info = (
+            self._kv_transfer_engine.get_kv_transfer_info()
+            if self.write_policy == StoreWritePolicy.ALWAYS
+            else None
+        )
         for label, state in self.request_states.get(request_id, {}).items():
             self.wait_for_retrieves(request_id, label)
 

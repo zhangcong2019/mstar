@@ -61,7 +61,8 @@ def _conductor_process_target(
     log_level: str = "INFO",
     cache_dir: str | None = None,
     tensor_comm_protocol=CommProtocol.RDMA,
-    tcp_transfer_device=""
+    tcp_transfer_device="",
+    device_type: str | None = None,
 ):
     """Runs DummyConductor.run() in a spawned process."""
     logging.basicConfig(
@@ -105,7 +106,8 @@ def _conductor_process_target(
         enable_prof=enable_prof,
         log_level=log_level,
         tensor_comm_protocol=tensor_comm_protocol,
-        tcp_transfer_device=tcp_transfer_device
+        tcp_transfer_device=tcp_transfer_device,
+        device_type=device_type,
     )
     try:
         conductor.run()
@@ -826,6 +828,12 @@ def main(argv: list[str] | None = None):
         help="Enable torch.cuda.nvtx markers during execution",
     )
     parser.add_argument(
+        "--device",
+        type=str, default=None,
+        help="Accelerator family for the workers: cuda, xpu, or cpu. "
+             "Worker N runs on {device}:N. Defaults to whatever this host has.",
+    )
+    parser.add_argument(
         "--tensor-comm-protocol",
         type=str, default="RDMA",
         help="Tensor transfer protocol: RDMA, TCP, or SHM (shared memory)"
@@ -904,7 +912,8 @@ def main(argv: list[str] | None = None):
             args.log_level,
             args.cache_dir,
             CommProtocol(args.tensor_comm_protocol),
-            args.tcp_transfer_device
+            args.tcp_transfer_device,
+            args.device,
         ),
     )
     conductor_proc.start()
