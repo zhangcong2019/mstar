@@ -29,3 +29,7 @@ mstar/worker/ASYNC_REDESIGN.md
 # local AI-assistant context (kept local, not published — cf. vllm-omni)
 CLAUDE.md
 AGENTS.md
+
+# Perf artifacts backing test/pi05/perf_pi05_droid.md — exempt from the
+# blanket *.json rule above so the benchmark evidence stays tracked.
+!test/pi05/perf_artifacts/**/*.json

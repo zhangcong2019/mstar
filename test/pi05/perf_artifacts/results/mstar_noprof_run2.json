@@ -1,0 +1,259 @@
+{
+  "system": "ours",
+  "model": "Pi05",
+  "request_type": "vision_language_action",
+  "profiling_type": "closed_loop",
+  "num_requests": 30,
+  "num_warmup": 10,
+  "completed": 30,
+  "failed": 0,
+  "wall_time_s": 2.0444222789956257,
+  "jct_mean_ms": 67.8378514344028,
+  "jct_median_ms": 66.64186998386867,
+  "jct_p90_ms": 75.99538170034066,
+  "jct_p95_ms": 77.34588280582102,
+  "jct_p99_ms": 79.39185379305854,
+  "request_throughput": 14.674072136769249,
+  "per_request": [
+    {
+      "request_id": 0,
+      "jct_ms": 64.1056569875218,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 1,
+      "jct_ms": 62.470203993143514,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 2,
+      "jct_ms": 63.794171990593895,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 3,
+      "jct_ms": 63.78488798509352,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 4,
+      "jct_ms": 60.24820700986311,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 5,
+      "jct_ms": 61.47654799860902,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 6,
+      "jct_ms": 64.08113101497293,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 7,
+      "jct_ms": 61.70832400675863,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 8,
+      "jct_ms": 64.65906300581992,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 9,
+      "jct_ms": 61.74567900598049,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 10,
+      "jct_ms": 63.59164899913594,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 11,
+      "jct_ms": 64.28118198527955,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 12,
+      "jct_ms": 62.1248240058776,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 13,
+      "jct_ms": 62.65038001583889,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 14,
+      "jct_ms": 70.71881098090671,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 15,
+      "jct_ms": 64.96199502726085,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 16,
+      "jct_ms": 69.9162810051348,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 17,
+      "jct_ms": 68.23479599552229,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 18,
+      "jct_ms": 66.64186998386867,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 19,
+      "jct_ms": 67.96812399988994,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 20,
+      "jct_ms": 70.73171701631509,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 21,
+      "jct_ms": 74.66847699834034,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 22,
+      "jct_ms": 75.9169369994197,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 23,
+      "jct_ms": 77.87320000352338,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 24,
+      "jct_ms": 71.07205400825478,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 25,
+      "jct_ms": 73.85949499439448,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 26,
+      "jct_ms": 72.0424689934589,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 27,
+      "jct_ms": 80.01214900286868,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 28,
+      "jct_ms": 73.09387600980699,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    },
+    {
+      "request_id": 29,
+      "jct_ms": 76.70138400862925,
+      "type": "vision_language_action",
+      "output_bytes": {
+        "action": 1920
+      }
+    }
+  ]
+}

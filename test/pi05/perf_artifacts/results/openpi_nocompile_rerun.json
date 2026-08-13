@@ -1,0 +1,261 @@
+{
+  "system": "openpi",
+  "model": "pi05",
+  "openpi_config": "pi05_droid",
+  "checkpoint": "gs://openpi-assets/checkpoints/pi05_droid",
+  "num_requests": 30,
+  "num_warmup": 10,
+  "completed": 30,
+  "failed": 0,
+  "jct_mean_ms": 48.37313600194951,
+  "jct_median_ms": 48.47672250616597,
+  "jct_std_ms": 0.47826381863682427,
+  "jct_p90_ms": 48.87293190258788,
+  "jct_p95_ms": 48.92695531161735,
+  "jct_p99_ms": 48.95899888986605,
+  "openpi_internal_mean_ms": 30.86318746742715,
+  "actions_per_sec": 310.0894678276694,
+  "request_throughput": 18.32776053950391,
+  "per_request": [
+    {
+      "request_id": 0,
+      "jct_ms": 48.95860201213509,
+      "openpi_internal_infer_ms": 30.87586500623729,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 1,
+      "jct_ms": 48.77019498962909,
+      "openpi_internal_infer_ms": 30.89789299701806,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 2,
+      "jct_ms": 48.17547200946137,
+      "openpi_internal_infer_ms": 30.898969009285793,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 3,
+      "jct_ms": 48.47981499915477,
+      "openpi_internal_infer_ms": 30.91273899190128,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 4,
+      "jct_ms": 48.141539009520784,
+      "openpi_internal_infer_ms": 30.859022997901775,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 5,
+      "jct_ms": 48.50536200683564,
+      "openpi_internal_infer_ms": 30.879725993145257,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 6,
+      "jct_ms": 48.719592989073135,
+      "openpi_internal_infer_ms": 30.94164999492932,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 7,
+      "jct_ms": 48.28578099841252,
+      "openpi_internal_infer_ms": 30.92040900082793,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 8,
+      "jct_ms": 48.47363001317717,
+      "openpi_internal_infer_ms": 30.778953994740732,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 9,
+      "jct_ms": 48.68483399332035,
+      "openpi_internal_infer_ms": 30.787875002715737,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 10,
+      "jct_ms": 47.3314830014715,
+      "openpi_internal_infer_ms": 30.84135800600052,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 11,
+      "jct_ms": 48.60634599754121,
+      "openpi_internal_infer_ms": 30.84707900416106,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 12,
+      "jct_ms": 48.871227001654916,
+      "openpi_internal_infer_ms": 30.851549992803484,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 13,
+      "jct_ms": 48.82484200061299,
+      "openpi_internal_infer_ms": 30.83378500014078,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 14,
+      "jct_ms": 47.66170900256839,
+      "openpi_internal_infer_ms": 30.785820999881253,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 15,
+      "jct_ms": 48.959160994854756,
+      "openpi_internal_infer_ms": 30.851770003209822,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 16,
+      "jct_ms": 47.48069800552912,
+      "openpi_internal_infer_ms": 30.78897000523284,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 17,
+      "jct_ms": 48.46915400412399,
+      "openpi_internal_infer_ms": 30.907348991604522,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 18,
+      "jct_ms": 48.590915990644135,
+      "openpi_internal_infer_ms": 30.895850009983405,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 19,
+      "jct_ms": 48.282535004545934,
+      "openpi_internal_infer_ms": 30.86584400443826,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 20,
+      "jct_ms": 47.369758001877926,
+      "openpi_internal_infer_ms": 30.83656200033147,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 21,
+      "jct_ms": 48.67969700717367,
+      "openpi_internal_infer_ms": 30.898881988832727,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 22,
+      "jct_ms": 48.329266006476246,
+      "openpi_internal_infer_ms": 30.882833001669496,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 23,
+      "jct_ms": 48.76626199984457,
+      "openpi_internal_infer_ms": 30.858293001074344,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 24,
+      "jct_ms": 48.86190700926818,
+      "openpi_internal_infer_ms": 30.843417000141926,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 25,
+      "jct_ms": 47.901683996315114,
+      "openpi_internal_infer_ms": 30.8686930075055,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 26,
+      "jct_ms": 48.888276010984555,
+      "openpi_internal_infer_ms": 30.932023000787012,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 27,
+      "jct_ms": 47.85900199203752,
+      "openpi_internal_infer_ms": 30.883412007824518,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 28,
+      "jct_ms": 48.36748800880741,
+      "openpi_internal_infer_ms": 30.823339999187738,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    },
+    {
+      "request_id": 29,
+      "jct_ms": 47.89784600143321,
+      "openpi_internal_infer_ms": 30.845690009300597,
+      "n_actions": 15,
+      "action_dim": 8,
+      "finite": true
+    }
+  ]
+}

@@ -136,12 +136,13 @@ def _build_obs(req_input) -> dict:
     DROIDDataset emits:
       - image_path           → first camera (mapped to exterior_image_1_left)
       - extra_image_paths[0] → second camera (mapped to wrist_image_left)
-      - extra_image_paths[1] → third camera (unused by openpi droid policy)
+    - extra_image_paths[1] → third camera (mapped to exterior_image_2_left)
       - model_kwargs["robot_state"] → 32-dim padded state vector
       - prompt → language instruction
 
     openpi DroidInputs (in droid_policy.py:make_droid_example) expects:
       observation/exterior_image_1_left : (H,W,3) uint8
+            observation/exterior_image_2_left : (H,W,3) uint8, optional
       observation/wrist_image_left      : (H,W,3) uint8
       observation/joint_position        : (7,) float
       observation/gripper_position      : (1,) or scalar float
@@ -159,14 +160,20 @@ def _build_obs(req_input) -> dict:
     base_img = _load_image_uint8(req_input.image_path)
     wrist_path = req_input.extra_image_paths[0] if req_input.extra_image_paths else req_input.image_path
     wrist_img = _load_image_uint8(wrist_path)
+    third_img = None
+    if len(req_input.extra_image_paths) > 1:
+        third_img = _load_image_uint8(req_input.extra_image_paths[1])
 
-    return {
+    obs = {
         "observation/exterior_image_1_left": base_img,
         "observation/wrist_image_left": wrist_img,
         "observation/joint_position": joint_pos,
         "observation/gripper_position": gripper_pos,
         "prompt": req_input.prompt or "manipulate the object",
     }
+    if third_img is not None:
+        obs["observation/exterior_image_2_left"] = third_img
+    return obs
 
 
 def parse_args() -> argparse.Namespace:
