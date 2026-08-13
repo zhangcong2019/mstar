@@ -2,8 +2,8 @@
 """Layer-by-layer diff of mstar's Pi0.5 forward path against lerobot.
 
 Unlike ``compare_with_lerobot.py``, this script does NOT go through the HTTP
-server. Instead it instantiates ``Pi05Model`` in-process via the same
-``load_lerobot_pi05_into_model`` remapper the production server uses, then
+server. Instead it instantiates ``Pi05Model`` in-process via the same lerobot->mstar remapper
+the production server uses (``Pi05Model._lerobot_remap``), then
 walks the forward in stages and prints summary stats for each intermediate
 tensor next to the corresponding lerobot tensor:
 
@@ -31,7 +31,6 @@ the components themselves.
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import types
 from pathlib import Path
@@ -95,7 +94,55 @@ def load_lerobot(device):
     from lerobot.policies.pi05 import PI05Policy
     print("Loading lerobot/pi05_base ...")
     policy = PI05Policy.from_pretrained(HF_REPO).to(device).eval()
+    patch_lerobot_embed_image(policy.model.paligemma_with_expert)
+    patch_lerobot_causal_mask()
     return policy.model, policy.config
+
+
+def patch_lerobot_embed_image(pali_with_expert):
+    """Repair ``PaliGemmaWithExpertModel.embed_image`` for current transformers.
+
+    lerobot reads ``get_image_features(...).pooler_output``, but current
+    transformers returns a plain tensor from ``get_image_features`` — already
+    divided by ``sqrt(hidden)``. Rather than undo that scaling, rebuild the
+    two ops explicitly: ``multi_modal_projector(vision_tower(x).last_hidden_state)``
+    then lerobot's ``* sqrt(hidden)`` normalizer.
+    """
+    import torch as _torch
+
+    pali = pali_with_expert.paligemma
+    scale = pali.config.text_config.hidden_size**0.5
+
+    def embed_image(image: _torch.Tensor):
+        out_dtype = image.dtype
+        # Vision tower + projector are kept in float32 (params_to_keep_float32).
+        feats = pali.model.vision_tower(image.to(_torch.float32)).last_hidden_state
+        feats = pali.model.multi_modal_projector(feats) * scale
+        return feats.to(out_dtype) if feats.dtype != out_dtype else feats
+
+    pali_with_expert.embed_image = embed_image
+
+
+def patch_lerobot_causal_mask():
+    """Adapt ``lerobot.policies.pi_gemma``'s ``create_causal_mask`` call.
+
+    lerobot 0.5.1 passes ``inputs_embeds=``; transformers 4.57 renamed that
+    parameter to ``input_embeds``. Wrap the symbol pi_gemma imported so both
+    spellings work.
+    """
+    from lerobot.policies import pi_gemma
+
+    inner = pi_gemma.create_causal_mask
+    if getattr(inner, "_mstar_probe_shim", False):
+        return
+
+    def create_causal_mask(*a, **kw):
+        if "inputs_embeds" in kw:
+            kw["input_embeds"] = kw.pop("inputs_embeds")
+        return inner(*a, **kw)
+
+    create_causal_mask._mstar_probe_shim = True
+    pi_gemma.create_causal_mask = create_causal_mask
 
 
 # ----------------------------------------------------------------------------
@@ -103,26 +150,20 @@ def load_lerobot(device):
 # ----------------------------------------------------------------------------
 
 def load_mstar(ref_model, ref_config, device):
-    from mstar.model.pi05.weight_loader import load_lerobot_pi05_into_model
-    from safetensors.torch import load_file
+    """Build a weight-loaded ``Pi05Model``.
 
+    Pi05Model owns its own lerobot->mstar remapping (``_lerobot_remap`` /
+    ``_extract_siglip_state_dict``), applied lazily by ``get_submodule()``.
+    We only need to pin ``config`` to values derived from the lerobot
+    reference *before* any submodule is materialized, so both sides use
+    identical shapes.
+    """
     from mstar.model.pi05.config import Pi05Config
     from mstar.model.pi05.pi05_model import Pi05Model
 
-    cache_root = os.environ.get(
-        "HF_HUB_CACHE",
-        os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")) + "/hub",
-    )
-    snap_root = Path(cache_root) / "models--lerobot--pi05_base" / "snapshots"
-    if not snap_root.exists():
-        snap_root = Path(cache_root).parent / "models--lerobot--pi05_base" / "snapshots"
-    safetensors_path = next(snap_root.iterdir()) / "model.safetensors"
-    print(f"loading mstar weights from {safetensors_path}")
-    state_dict = load_file(str(safetensors_path), device="cpu")
-
     pali_layer = ref_model.paligemma_with_expert.paligemma.model.language_model.layers[0]
     ge_layer = ref_model.paligemma_with_expert.gemma_expert.model.layers[0]
-    mstar_model = Pi05Model(model_path_hf="lerobot/pi05_base", skip_weight_loading=True)
+    mstar_model = Pi05Model(model_path_hf=HF_REPO)
     mstar_model.config = Pi05Config(
         hidden_size=pali_layer.self_attn.config.hidden_size,
         action_hidden_size=ref_model.action_in_proj.out_features,
@@ -143,12 +184,7 @@ def load_mstar(ref_model, ref_config, device):
         vit_image_size=224,
         vit_patch_size=14,
     )
-    missing = load_lerobot_pi05_into_model(
-        mstar_model, state_dict, device=str(device), strict=False
-    )
-    for name, keys in missing.items():
-        if keys:
-            print(f"  WARNING: bucket {name} has {len(keys)} missing keys: {keys[:3]}")
+    print(f"loading mstar weights from {HF_REPO} snapshot ...")
     return mstar_model
 
 
@@ -281,31 +317,37 @@ def main():
             ref_emb = ref_model.paligemma_with_expert.embed_image(img.to(dtype))
             ref_per_cam.append(ref_emb)  # [1, 256, 2048] each, ALREADY scaled by sqrt(hidden)
 
-        # mstar: run Pi05ViTEncoderSubmodule.preprocess + forward on the SAME [-1,1] inputs
-        # (mimicking what data_worker would feed in, but in [-1,1] form to avoid double scaling).
-        from mstar.communication.tensors import NameToTensorList
-        per_request_inputs: list[NameToTensorList] = [
-            {
+        # mstar: run Pi05ViTEncoderSubmodule.prepare_inputs -> preprocess -> forward
+        # on the SAME [-1,1] inputs (mimicking what data_worker would feed in,
+        # but in [-1,1] form to avoid double scaling).
+        from mstar.conductor.request_info import CurrentForwardPassInfo
+        from mstar.model.submodule_base import ModelInputsFromEngine
+        info = CurrentForwardPassInfo(
+            graph_walk="prefill", requires_cfg=False, fwd_index=0, random_seed=0,
+            max_tokens=0, sampling_config={}, request_id="r0"
+        )
+        # No cache_manager: the vit encoder is STATELESS, and for the LLM we
+        # bypass preprocess() (which is the only thing that plans attention).
+        engine_inputs = ModelInputsFromEngine(
+            request_ids=["r0"], per_request_info={"r0": info}, cache_manager=None
+        )
+        # NOTE: passing already-[-1,1] images so _prepare_one's auto-detect leaves them alone.
+        vit_node_inputs = vit_submodule.prepare_inputs(
+            graph_walk="prefill",
+            fwd_info=info,
+            inputs={
                 "image_inputs": [
                     torch.stack([img.squeeze(0) for img in mstar_images], dim=0)
                 ]  # [num_cams=3, 3, 224, 224] in [-1,1]
-            }
-        ]
-        # NOTE: passing already-[-1,1] images so _preprocess_one's auto-detect leaves them alone.
-        from mstar.conductor.request_info import CurrentForwardPassInfo
-        info = CurrentForwardPassInfo(
-            graph_walk="prefill", requires_cfg=False, fwd_index=0, random_seed=0,
-            sampling_config={}, request_id="r0"
+            },
         )
         prep = vit_submodule.preprocess(
             graph_walk="prefill",
-            per_request_inputs=per_request_inputs,
-            request_ids=["r0"],
-            per_request_info={"r0": info},
-            cache_manager=None,
+            engine_inputs=engine_inputs,
+            inputs=[vit_node_inputs],
         )
         mstar_img_features = vit_submodule.forward(
-            request_info=info, **prep
+            graph_walk="prefill", engine_inputs=engine_inputs, **prep
         )["img_emb"][0]  # [num_cams * 256, 2048] — UNSCALED (sqrt happens in LLM submodule)
 
     # Compare per-camera. mstar img_emb is unscaled; lerobot ref_per_cam is scaled
@@ -325,26 +367,20 @@ def main():
         )
         ref_prefix = ref_prefix_embs[0]
 
-        # mstar _preprocess_prefill, with the freshly-encoded img_emb above.
-        per_request_inputs_llm: list[NameToTensorList] = [
-            {
+        # mstar prepare_inputs, with the freshly-encoded img_emb above. This is
+        # where the img/text embedding + sqrt(hidden) scaling happens (mirroring
+        # lerobot's embed_prefix). We stop here rather than calling preprocess(),
+        # which only concatenates across requests and plans attention/rope on a
+        # real cache_manager we don't have.
+        llm_node_inputs = llm_submodule.prepare_inputs(
+            graph_walk="prefill",
+            fwd_info=info,
+            inputs={
                 "img_emb": [mstar_img_features],
                 "text_inputs": [tokens[0]],
-            }
-        ]
-        # We don't actually need a real cache_manager for this stage — just to
-        # call the helper that builds prefix_embs. Pi05LLMSubmodule._preprocess_prefill
-        # also calls plan_attention/plan_rope which need a real cache manager.
-        # Build a dummy that just no-ops the plan_* calls:
-        class _NoopCache:
-            def plan_attention(self, *a, **k): pass
-            def plan_rope(self, *a, **k): pass
-        mstar_prefill_in = llm_submodule._preprocess_prefill(
-            per_request_inputs=per_request_inputs_llm,
-            request_ids=["r0"],
-            cache_manager=_NoopCache(),
+            },
         )
-        mstar_prefix = mstar_prefill_in["prefix_embs"]
+        mstar_prefix = llm_node_inputs.input_embeds
 
     stat("prefix embeds (img+text)", mstar_prefix, ref_prefix, tol=args.tol)
 
@@ -407,27 +443,22 @@ def main():
         for L in range(n_layers):
             action_handle._prefix_kv[L] = prefill_handle.captured_kv[L]
 
-        from mstar.model.pi05.components.flow_matching import sincos_timestep_embedding
+        # Drive the production Euler step (timestep embedding + time_mlp +
+        # action expert + out_proj) so this stage exercises the same code the
+        # action_gen graph walk runs.
         num_steps = ref_config.num_inference_steps
-        dt = -1.0 / num_steps
-        x_t = noise.clone().to(dtype)
-        time = torch.tensor(1.0, device=device, dtype=dtype)
+        fraction = llm_submodule._get_timestep_emb_fraction()
+        time_emb_buffer = llm_submodule._get_time_emb_buffer(1)
+        x_t = noise.clone().to(dtype)[0]  # [horizon, action_dim]
+        ts = torch.zeros(1, device=device, dtype=torch.long)
         for _ in range(num_steps):
-            time_emb = sincos_timestep_embedding(
-                time.unsqueeze(0),
-                dim=mstar_model.config.action_hidden_size,
-                min_period=ref_config.min_period,
-                max_period=ref_config.max_period,
-            ).squeeze(0)
-            adarms_cond = llm_submodule.time_mlp(time_emb.to(dtype))
-            suffix = llm_submodule.action_in_proj(x_t[0])
-            suffix_out = llm_submodule.action_expert(
-                query_sequence=suffix, cache_handle=action_handle, adarms_cond=adarms_cond
+            x_t, ts = llm_submodule._euler_step(
+                x_t, ts,
+                fraction=fraction,
+                time_emb_buffer=time_emb_buffer,
+                cache_handle=action_handle,
             )
-            v_t = llm_submodule.action_out_proj(suffix_out)
-            x_t = x_t + dt * v_t.unsqueeze(0)
-            time = time + dt
-        ours_actions = x_t
+        ours_actions = x_t.unsqueeze(0)
 
         ref_actions = ref_model.sample_actions(
             images=[i.to(dtype) for i in mstar_images],
