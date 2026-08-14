@@ -90,59 +90,139 @@ def build_inputs(seed: int, device: torch.device):
 # ----------------------------------------------------------------------------
 
 def load_lerobot(device):
+    require_lerobot_pinned_transformers()
     stub_broken_lerobot_subpackages()
     from lerobot.policies.pi05 import PI05Policy
     print("Loading lerobot/pi05_base ...")
     policy = PI05Policy.from_pretrained(HF_REPO).to(device).eval()
-    patch_lerobot_embed_image(policy.model.paligemma_with_expert)
-    patch_lerobot_causal_mask()
+    assert_openpi_image_convention(policy.model.paligemma_with_expert)
+    assert_openpi_prefix_conventions(policy.model.paligemma_with_expert)
     return policy.model, policy.config
 
 
-def patch_lerobot_embed_image(pali_with_expert):
-    """Repair ``PaliGemmaWithExpertModel.embed_image`` for current transformers.
+def assert_openpi_image_convention(pali_with_expert):
+    """Verify lerobot's own ``embed_image`` matches openpi's image convention.
 
-    lerobot reads ``get_image_features(...).pooler_output``, but current
-    transformers returns a plain tensor from ``get_image_features`` — already
-    divided by ``sqrt(hidden)``. Rather than undo that scaling, rebuild the
-    two ops explicitly: ``multi_modal_projector(vision_tower(x).last_hidden_state)``
-    then lerobot's ``* sqrt(hidden)`` normalizer.
+    openpi feeds image tokens into the prefix **unscaled**, i.e. exactly
+    ``multi_modal_projector(vision_tower(x).last_hidden_state)``:
+
+      * jax:     ``PaliGemma.img(...)`` output is appended as-is
+                 (openpi/src/openpi/models/pi0.py:114-116); only the *text*
+                 stream gets ``sqrt(width)``
+                 (openpi/src/openpi/models/gemma.py:150).
+      * pytorch: openpi ships a patched ``get_image_features`` with upstream's
+                 ``/ sqrt(hidden)`` line REMOVED
+                 (transformers_replace/models/paligemma/modeling_paligemma.py:242-245)
+                 and ``embed_image`` does not multiply
+                 (models_pytorch/gemma_pytorch.py:84-85).
+
+    lerobot arrives at the same value by a different route: on its pinned
+    ``transformers==5.3.0``, ``get_image_features`` returns an output object
+    whose ``pooler_output`` is already ``projector(...) / sqrt(hidden)``
+    (transformers/models/paligemma/modeling_paligemma.py:267-276), and
+    lerobot multiplies that back by ``sqrt(hidden)``. So lerobot's
+    ``embed_image`` == openpi's unscaled projector output, and we can use
+    lerobot's real code path as the reference rather than overriding it.
+
+    This asserts that identity instead of assuming it, because the ``/ sqrt``
+    lives in transformers and lerobot's ``* sqrt`` only cancels it on versions
+    that still apply it. On transformers 4.57, for instance,
+    ``get_image_features`` returns a bare tensor and lerobot raises
+    AttributeError; a future version could silently drop the division instead,
+    leaving the reference sqrt(hidden) too large.
     """
     import torch as _torch
 
     pali = pali_with_expert.paligemma
-    scale = pali.config.text_config.hidden_size**0.5
+    size = pali.config.vision_config.image_size
+    with _torch.no_grad():
+        probe_img = _torch.zeros(
+            1, 3, size, size,
+            device=next(pali.parameters()).device, dtype=_torch.float32,
+        )
+        openpi_value = pali.model.multi_modal_projector(
+            pali.model.vision_tower(probe_img).last_hidden_state
+        )
+        lerobot_value = pali_with_expert.embed_image(probe_img)
+    if not _torch.allclose(lerobot_value.float(), openpi_value.float(), atol=1e-3, rtol=1e-3):
+        raise AssertionError(
+            "lerobot's embed_image no longer equals openpi's unscaled projector "
+            f"output (max delta {(lerobot_value - openpi_value).abs().max():.3e}). "
+            "transformers likely changed the internal 1/sqrt(hidden) factor in "
+            "get_image_features; re-derive the image scale before trusting this "
+            f"reference. Installed transformers: {_transformers_version()} "
+            "(lerobot 0.5.1 pins 5.3.0)."
+        )
 
-    def embed_image(image: _torch.Tensor):
-        out_dtype = image.dtype
-        # Vision tower + projector are kept in float32 (params_to_keep_float32).
-        feats = pali.model.vision_tower(image.to(_torch.float32)).last_hidden_state
-        feats = pali.model.multi_modal_projector(feats) * scale
-        return feats.to(out_dtype) if feats.dtype != out_dtype else feats
 
-    pali_with_expert.embed_image = embed_image
+def assert_openpi_prefix_conventions(pali_with_expert):
+    """Fail loudly if lerobot stops matching openpi on the *text* branch.
 
+    openpi applies ``sqrt(width)`` to language tokens exactly once and applies
+    no normalizer inside the decoder:
 
-def patch_lerobot_causal_mask():
-    """Adapt ``lerobot.policies.pi_gemma``'s ``create_causal_mask`` call.
+      * ``Embedder.encode``: ``x *= sqrt(embed_dim)``
+        (openpi/src/openpi/models/gemma.py:150), mirrored by
+        ``lang_emb * sqrt(dim)`` in the pytorch port
+        (models_pytorch/pi0_pytorch.py:215-217) over a plain ``nn.Embedding``.
+      * openpi comments out Gemma's ``hidden_states * normalizer``
+        (transformers_replace/models/gemma/modeling_gemma.py:516); lerobot's
+        ``PiGemmaModel.forward`` likewise omits it.
 
-    lerobot 0.5.1 passes ``inputs_embeds=``; transformers 4.57 renamed that
-    parameter to ``input_embeds``. Wrap the symbol pi_gemma imported so both
-    spellings work.
+    lerobot supplies the ``sqrt`` in ``embed_prefix``, so the two things that
+    must hold are: the embedding carries no internal scale of its own, and the
+    decoder in use is lerobot's override rather than upstream ``GemmaModel``
+    (which DOES multiply by the normalizer, and would make the reference
+    sqrt(hidden) too large).
     """
-    from lerobot.policies import pi_gemma
+    lm = pali_with_expert.paligemma.model.language_model
+    if type(lm).__name__ != "PiGemmaModel":
+        raise AssertionError(
+            f"language_model is {type(lm).__name__}, not lerobot's PiGemmaModel. "
+            "Upstream GemmaModel.forward applies hidden_states * sqrt(hidden), "
+            "which openpi omits — the reference prefix would be sqrt(hidden) too large."
+        )
+    embed_scale = getattr(lm.embed_tokens, "embed_scale", None)
+    if embed_scale is not None and float(embed_scale) != 1.0:
+        raise AssertionError(
+            f"embed_tokens carries an internal embed_scale={float(embed_scale)}; "
+            "combined with lerobot's explicit sqrt(hidden) in embed_prefix the text "
+            "stream would be scaled twice, which openpi does not do."
+        )
 
-    inner = pi_gemma.create_causal_mask
-    if getattr(inner, "_mstar_probe_shim", False):
-        return
 
-    def create_causal_mask(*a, **kw):
-        if "inputs_embeds" in kw:
-            kw["input_embeds"] = kw.pop("inputs_embeds")
-        return inner(*a, **kw)
+def _transformers_version():
+    import transformers
+    return transformers.__version__
 
-    create_causal_mask._mstar_probe_shim = True
-    pi_gemma.create_causal_mask = create_causal_mask
+
+def require_lerobot_pinned_transformers():
+    """Run the reference on the transformers version lerobot 0.5.1 pins.
+
+    This probe uses lerobot's real code path as the openpi reference, so it
+    needs the version lerobot was written against (``transformers==5.3.0``,
+    declared by its ``transformers-dep`` extra). Two known breakages on other
+    versions, both silent-looking but fatal:
+
+      * 4.57 renamed ``create_causal_mask``'s ``inputs_embeds`` parameter to
+        ``input_embeds``, so ``pi_gemma``'s call raises TypeError.
+      * 4.57's ``get_image_features`` returns a bare tensor rather than an
+        output object, so ``embed_image``'s ``.pooler_output`` raises
+        AttributeError.
+
+    Rather than shim these (the previous approach — it reimplemented parts of
+    lerobot and risked drifting from it), require the pinned version so the
+    reference is lerobot's actual behaviour.
+    """
+    version = _transformers_version()
+    major_minor = tuple(int(p) for p in version.split(".")[:2])
+    if major_minor < (5, 0):
+        raise RuntimeError(
+            f"transformers {version} is installed, but lerobot 0.5.1 pins "
+            "transformers==5.3.0 and is not compatible with 4.x "
+            "(create_causal_mask/get_image_features signatures differ). "
+            "Install it with: pip install 'transformers==5.3.0'"
+        )
 
 
 # ----------------------------------------------------------------------------
@@ -315,7 +395,7 @@ def main():
         ref_per_cam = []
         for img in mstar_images:
             ref_emb = ref_model.paligemma_with_expert.embed_image(img.to(dtype))
-            ref_per_cam.append(ref_emb)  # [1, 256, 2048] each, ALREADY scaled by sqrt(hidden)
+            ref_per_cam.append(ref_emb)  # [1, 256, 2048] each, UNSCALED (openpi convention)
 
         # mstar: run Pi05ViTEncoderSubmodule.prepare_inputs -> preprocess -> forward
         # on the SAME [-1,1] inputs (mimicking what data_worker would feed in,
@@ -350,11 +430,18 @@ def main():
             graph_walk="prefill", engine_inputs=engine_inputs, **prep
         )["img_emb"][0]  # [num_cams * 256, 2048] — UNSCALED (sqrt happens in LLM submodule)
 
-    # Compare per-camera. mstar img_emb is unscaled; lerobot ref_per_cam is scaled
-    # by sqrt(hidden) in embed_image.
-    image_scale = mstar_model.config.hidden_size**0.5
+    # Compare per-camera. The vit submodule emits raw connector output; the
+    # image scale is applied later, in the LLM submodule's prepare_inputs. Read
+    # that factor off the submodule rather than hardcoding it, so this stage
+    # reports what mstar ACTUALLY does against openpi's convention (scale = 1).
+    image_scale = llm_submodule._image_embed_scale
     mstar_per_cam_scaled = (
         mstar_img_features.reshape(3, 256, -1) * image_scale
+    )
+    print(f"  mstar _image_embed_scale = {image_scale:.4f}  (openpi: 1.0)")
+    print(
+        f"  mstar _text_embed_scale  = {llm_submodule._text_embed_scale:.4f}  "
+        f"(openpi: sqrt(hidden) = {mstar_model.config.hidden_size**0.5:.4f})"
     )
     ref_per_cam_stacked = torch.cat([r for r in ref_per_cam], dim=0)  # [3, 256, 2048]
     stat("vit_encoder per-cam scaled", mstar_per_cam_scaled, ref_per_cam_stacked, tol=args.tol)
@@ -451,11 +538,13 @@ def main():
         time_emb_buffer = llm_submodule._get_time_emb_buffer(1)
         x_t = noise.clone().to(dtype)[0]  # [horizon, action_dim]
         ts = torch.zeros(1, device=device, dtype=torch.long)
-        for _ in range(num_steps):
+        for step in range(num_steps):
             x_t, ts = llm_submodule._euler_step(
                 x_t, ts,
                 fraction=fraction,
-                time_emb_buffer=time_emb_buffer,
+                # _get_time_emb_buffer is (bs, num_flow_steps, hidden) — one
+                # row per unrolled Euler step; _euler_step wants (bs, hidden).
+                time_emb_buffer=time_emb_buffer[:, step],
                 cache_handle=action_handle,
             )
         ours_actions = x_t.unsqueeze(0)
