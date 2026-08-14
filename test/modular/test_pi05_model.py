@@ -86,7 +86,11 @@ def test_pi05_action_gen_is_loop_with_action_output_emission():
     walks = model.get_graph_walk_graphs()
     action_gen = walks[Pi05Model.ACTION_GEN_WALK]
     assert isinstance(action_gen, Loop)
-    assert action_gen.max_iters== model.config.num_flow_steps == 10
+    # One node execution, not one per Euler step: the LLM submodule unrolls
+    # all num_flow_steps steps internally so the whole denoise loop fits in a
+    # single CUDA graph replay.
+    assert action_gen.max_iters == 1
+    assert model.config.num_flow_steps == 10
     # The terminal output emits to the client with the action modality.
     # Its ``name`` must match one of the section's loop-back edge names so
     # that Loop._replace_outputs_for_final_iter can swap it in on the final

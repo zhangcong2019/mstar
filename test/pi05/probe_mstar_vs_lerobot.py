@@ -538,11 +538,13 @@ def main():
         time_emb_buffer = llm_submodule._get_time_emb_buffer(1)
         x_t = noise.clone().to(dtype)[0]  # [horizon, action_dim]
         ts = torch.zeros(1, device=device, dtype=torch.long)
-        for _ in range(num_steps):
+        for step in range(num_steps):
             x_t, ts = llm_submodule._euler_step(
                 x_t, ts,
                 fraction=fraction,
-                time_emb_buffer=time_emb_buffer,
+                # One buffer row per Euler step, as the production denoise
+                # loop does — _euler_step expects a 2D (bs, hidden) slice.
+                time_emb_buffer=time_emb_buffer[:, step],
                 cache_handle=action_handle,
             )
         ours_actions = x_t.unsqueeze(0)

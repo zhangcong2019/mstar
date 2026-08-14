@@ -436,7 +436,12 @@ class Pi05Model(Model):
                     GraphEdge(next_node="LLM", name="timestep_index"),
                 ],
             ),
-            max_iters=self.config.num_flow_steps,
+            # ONE iteration: the LLM submodule unrolls all ``num_flow_steps``
+            # Euler steps internally (Pi05LLMSubmodule._forward_action_gen_batched)
+            # so the whole denoise loop is a single node execution / single
+            # graph replay. Set this back to ``num_flow_steps`` only if the
+            # submodule is reverted to one step per call — the two must agree.
+            max_iters=1,
             outputs=[
                 GraphEdge(
                     next_node=EMIT_TO_CLIENT,

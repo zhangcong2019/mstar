@@ -5,8 +5,9 @@ Two submodules:
   Pi05LLMSubmodule        -- combined PaliGemma + action expert. Dispatches by
                              graph_walk between prefill (PaliGemma writes the
                              prefix KV cache) and action_gen (action expert
-                             reads the frozen prefix KV cache and runs one
-                             Euler flow-matching step).
+                             reads the frozen prefix KV cache and runs the
+                             full num_flow_steps Euler flow-matching loop,
+                             unrolled so one call = one CUDA graph replay).
 """
 
 import logging
@@ -378,9 +379,13 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
           processed in a single PaliGemma forward with batched FlashInfer
           attention. Each request can have a different prefix length (different
           text prompt lengths).
-        - ``action_gen``: all requests in a batch are at the same Euler
-          iteration (guaranteed by the Loop primitive), so their suffix tokens
-          can be concatenated and processed in a single action expert forward.
+        - ``action_gen``: the whole denoise loop runs inside one node
+          execution, and ``_euler_step`` takes a per-request ``[N]`` timestep
+          anyway, so suffix tokens can be concatenated and processed in a
+          single action expert forward regardless of where each request is.
+          (The old rationale here — "the Loop primitive guarantees a shared
+          Euler iteration" — was never true: Loop is deepcopied per request,
+          see mstar/graph/node_manager_utils.py.)
         """
         return True
 
@@ -408,16 +413,31 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
         return self._fraction
 
     def _get_time_emb_buffer(self, bs: int) -> torch.Tensor:
-        """Return a pre-allocated slice of shape (bs, action_hidden_size).
+        """Return a pre-allocated slice of shape (bs, num_flow_steps, hidden).
 
         Allocated once at the largest capture batch size (float32, matching
-        noisy_actions dtype). sincos_timestep_embedding fully overwrites it
-        every step, so no zeroing is needed — torch.empty suffices.
+        noisy_actions dtype). sincos_timestep_embedding fully overwrites its
+        slice every step, so no zeroing is needed — torch.empty suffices.
+
+        One row per Euler step, not one shared row: the denoise loop is
+        unrolled inside a single CUDA graph capture, so all
+        ``num_flow_steps`` writes live in the same graph. A shared row would
+        make step i's ``time_mlp`` read race step i+1's write — safe in
+        practice (kernels in a graph are ordered), but only implicitly, and
+        not at all under torch.compile in eager mode. Giving each step its
+        own row removes the hazard entirely for ~10 * bs * hidden floats.
+
+        Batch stays the LEADING dim (steps go second) because the graph
+        runner interns preprocess outputs into a shared static buffer sized
+        by the largest capture batch and re-slices smaller batches along
+        dim 0 only — CudaGraphRunner._intern_static_buffer hard-fails if the
+        trailing dims differ between buckets. So step-major layout would
+        break capture at bs<4.
         """
         max_bs = max(self.ACTION_GEN_CAPTURE_BATCH_SIZES)
         if self._time_emb_buffer is None:
             self._time_emb_buffer = torch.empty(
-                max_bs, self.config.action_hidden_size,
+                max_bs, self.config.num_flow_steps, self.config.action_hidden_size,
                 device=self.get_device(),
                 dtype=torch.float32,
             )
@@ -450,8 +470,9 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
         logger.info(
             "Pi05LLMSubmodule.get_cuda_graph_configs: capturing 'action_gen' "
             "graph with input_seq_len=%d, noisy_actions=(%d, %d), batch_sizes=[1,2,4] "
-            "(num_flow_steps=%d denoising iters runs INSIDE this captured graph; "
-            "denoising count is independent of horizon)",
+            "(all %d denoising iters are unrolled INSIDE this captured graph, so "
+            "num_flow_steps is baked in at capture time; denoising count is "
+            "independent of horizon)",
             self.config.action_horizon,
             self.config.action_horizon, self.config.action_dim,
             self.config.num_flow_steps,
@@ -563,6 +584,11 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
             )
             ts = torch.zeros(1, device=device, dtype=torch.long)
         else:
+            # Dead path since the denoise loop moved inside the node
+            # (Loop max_iters=1, so there is never a previous iteration to
+            # take noisy_actions from). Kept as a cheap revert path for
+            # max_iters=num_flow_steps; delete along with the loop-back
+            # GraphEdges once the unrolled version has soaked.
             noisy = inputs["noisy_actions"][0]
             ts = inputs["timestep_index"][0]
 
@@ -721,16 +747,31 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
         time_emb_buffer: torch.Tensor,
         **kwargs
     ) -> dict[str, NameToTensorList]:
-        """Batched action_gen: single action expert forward, then split per-request."""
+        """Batched action_gen: the full denoise loop, then split per-request.
+
+        All ``num_flow_steps`` Euler steps run here, in a plain Python loop
+        that is fully unrolled at CUDA-graph capture time. The graph node is
+        therefore executed once per request instead of once per Euler step,
+        which removes ~9/10 of the framework scheduling round-trips (the
+        dominant cost: GPU work per step is ~0.2ms, node dispatch ~2ms).
+
+        This is why the ``action_gen`` graph config sets
+        ``advance_seq_lens=False`` — every step re-reads the same frozen
+        prefix pages, so seq_lens must not grow across the loop. Attention is
+        planned once in ``_preprocess_action_gen`` (outside the graph) and
+        reused by all steps.
+        """
 
         horizon = self.config.action_horizon
 
-        next_actions, next_index = self._euler_step(
-            noisy_actions, timestep_index,
-            fraction=fraction,
-            time_emb_buffer=time_emb_buffer,
-            cache_handle=cache_manager
-        )
+        next_actions, next_index = noisy_actions, timestep_index
+        for step in range(self.config.num_flow_steps):
+            next_actions, next_index = self._euler_step(
+                next_actions, next_index,
+                fraction=fraction,
+                time_emb_buffer=time_emb_buffer[:, step],
+                cache_handle=cache_manager
+            )
 
         # Split back per-request by horizon.
         result: dict[str, NameToTensorList] = {}
@@ -771,8 +812,12 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
 
         ``noisy_actions`` and ``timestep_index`` arrive as single-element
         lists from preprocess (to keep the data structure uniform with the
-        batched path). We unpack the first element, run one Euler step, and
-        return the loop-back edges.
+        batched path). We unpack the first element, run the full denoise
+        loop, and return the loop-back edges.
+
+        Must stay step-for-step identical to ``_forward_action_gen_batched``:
+        the graph walk now runs a single Loop iteration, so whichever path
+        executes has to produce the finished actions on its own.
         """
         # Unpack from list form (preprocess always returns lists now).
         if isinstance(noisy_actions, list):
@@ -780,12 +825,14 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
         if isinstance(timestep_index, list):
             timestep_index = timestep_index[0]
 
-        next_actions, next_index = self._euler_step(
-            noisy_actions, timestep_index,
-            fraction=fraction,
-            time_emb_buffer=time_emb_buffer,
-            cache_handle=cache_handle
-        )
+        next_actions, next_index = noisy_actions, timestep_index
+        for step in range(self.config.num_flow_steps):
+            next_actions, next_index = self._euler_step(
+                next_actions, next_index,
+                fraction=fraction,
+                time_emb_buffer=time_emb_buffer[:, step],
+                cache_handle=cache_handle
+            )
         # We ALWAYS return both loop-back edges, even on the final iteration.
         # The Loop primitive (mstar/graph/base.py:Loop) handles the final-iter
         # swap automatically: it matches the section's output ``noisy_actions``
