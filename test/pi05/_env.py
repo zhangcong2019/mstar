@@ -31,6 +31,8 @@ def load_env() -> None:
 
 def get_server_url() -> str:
     load_env()
-    host = os.environ.get("HOST", "0.0.0.0")
-    port = os.environ.get("PORT", "8000")
+    host = os.environ.get("MSTAR_HOST") or os.environ.get("HOST") or "localhost"
+    if host in {"0.0.0.0", "::"} or host.endswith("-conda-linux-gnu"):
+        host = "localhost"
+    port = os.environ.get("MSTAR_PORT") or os.environ.get("PORT", "8000")
     return f"http://{host}:{port}/generate"

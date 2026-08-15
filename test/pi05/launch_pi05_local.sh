@@ -33,6 +33,8 @@ DEVICES="${DEVICES:-0}"
 PORT="${PORT:-8000}"
 PI05_CACHE_DIR="${PI05_CACHE_DIR:-${HOME}/pi05}"
 PI05_CONFIG="${PI05_CONFIG:-configs/pi05.yaml}"
+TENSOR_PROTOCOL="${TENSOR_PROTOCOL:-SHM}"
+LOG_LEVEL="${LOG_LEVEL:-INFO}"
 
 CUDA_INCLUDE_DIR="${CUDA_INCLUDE_DIR:-${CONDA_PREFIX}/lib/python3.12/site-packages/nvidia/cu13/include}"
 CUDA_STUB_DIR="${CUDA_STUB_DIR:-/usr/local/cuda-13.3/targets/x86_64-linux/lib/stubs}"
@@ -50,11 +52,24 @@ echo "  devices: ${DEVICES}"
 echo "  port:    ${PORT}"
 echo "  cache:   ${PI05_CACHE_DIR}"
 echo "  config:  ${PI05_CONFIG}"
+echo "  tensor:  ${TENSOR_PROTOCOL}"
+echo "  log:     ${LOG_LEVEL}"
 echo "  cpath:   ${CUDA_INCLUDE_DIR}"
 echo "  libpath: ${CUDA_DRIVER_LIB_DIR}:${CUDA_STUB_DIR}"
 
-mstar serve pi05 \
+cmd=(mstar serve pi05 \
     --gpus "${DEVICES}" \
     --port "${PORT}" \
     --cache-dir "${PI05_CACHE_DIR}" \
-    --config "${PI05_CONFIG}"
+    --config "${PI05_CONFIG}" \
+    --tensor-comm-protocol "${TENSOR_PROTOCOL}" \
+    --log-level "${LOG_LEVEL}")
+
+if [[ "${LOG_STATS:-0}" == "1" ]]; then
+    cmd+=(--log-stats)
+fi
+if [[ -n "${LOG_STATS_FILE:-}" ]]; then
+    cmd+=(--log-stats-file "${LOG_STATS_FILE}")
+fi
+
+"${cmd[@]}"

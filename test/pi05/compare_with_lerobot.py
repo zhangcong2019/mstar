@@ -38,6 +38,7 @@ import base64
 import io
 import json
 import sys
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -67,7 +68,9 @@ def server_seed_for(request_id: str) -> int:
     return int.from_bytes(digest[:4], "little")
 
 
-def reproduce_server_noise(request_id: str, device: torch.device) -> torch.Tensor:
+def reproduce_server_noise(
+    request_id: str, device: torch.device, seed: int | None = None
+) -> torch.Tensor:
     """Reproduce the noise tensor that ``Pi05LLMSubmodule._preprocess_action_gen``
     will sample on iteration 0 for this request.
 
@@ -76,7 +79,7 @@ def reproduce_server_noise(request_id: str, device: torch.device) -> torch.Tenso
         generator = torch.Generator(device=device).manual_seed(info.random_seed)
         noisy_actions = torch.randn(action_horizon, action_dim, device=device, generator=generator)
     """
-    seed = server_seed_for(request_id)
+    seed = server_seed_for(request_id) if seed is None else seed
     generator = torch.Generator(device=device).manual_seed(seed)
     noise = torch.randn(
         ACTION_HORIZON, ACTION_DIM, device=device, generator=generator
@@ -111,6 +114,7 @@ def build_deterministic_images(seed: int = 12345) -> list[bytes]:
 def post_to_server(
     *,
     request_id: str,
+    seed: int | None,
     text: str,
     state: list[float],
     image_bytes: list[bytes],
@@ -121,12 +125,15 @@ def post_to_server(
         ("files", (f"camera_{i}.png", blob, "image/png"))
         for i, blob in enumerate(image_bytes)
     ]
+    model_kwargs = {"robot_state": state}
+    if seed is not None:
+        model_kwargs["seed"] = seed
     data = {
         "text": text,
         "input_modalities": "image,text",
         "output_modalities": "action",
         "streaming": "false",
-        "model_kwargs": json.dumps({"robot_state": state}),
+        "model_kwargs": json.dumps(model_kwargs),
         "request_id": request_id,
     }
     print(f"POST  {url}  request_id={request_id}")
@@ -349,8 +356,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--request-id",
-        default=DEFAULT_REQUEST_ID,
-        help="Pinned request id (md5-hashed into the conductor seed).",
+        default=None,
+        help="Optional request id. Defaults to a fresh id to avoid reusing stale server state.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Explicit server RNG seed. Defaults to the old fixed request-id seed.",
     )
     parser.add_argument("--text", default="pick up the block")
     parser.add_argument(
@@ -377,6 +390,11 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.request_id is None:
+        args.request_id = f"{DEFAULT_REQUEST_ID}_{uuid.uuid4().hex[:8]}"
+        if args.seed is None:
+            args.seed = server_seed_for(DEFAULT_REQUEST_ID)
+
     device = torch.device(args.device)
 
     # ----- 1. Build deterministic inputs -----
@@ -394,6 +412,7 @@ def main():
     # ----- 2. POST to server -----
     server_actions = post_to_server(
         request_id=args.request_id,
+        seed=args.seed,
         text=args.text,
         state=state_values,
         image_bytes=image_bytes,
@@ -401,9 +420,10 @@ def main():
     print(f"server returned action shape: {server_actions.shape}")
 
     # ----- 3. Reproduce server noise -----
-    noise = reproduce_server_noise(args.request_id, device=device)
+    noise = reproduce_server_noise(args.request_id, device=device, seed=args.seed)
+    seed_label = args.seed if args.seed is not None else server_seed_for(args.request_id)
     print(
-        f"reproduced noise: shape={tuple(noise.shape)}  seed={server_seed_for(args.request_id)}  "
+        f"reproduced noise: shape={tuple(noise.shape)}  seed={seed_label}  "
         f"first8={noise[0, :8].cpu().tolist()}"
     )
 

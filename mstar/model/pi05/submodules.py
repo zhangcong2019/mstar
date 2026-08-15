@@ -11,6 +11,7 @@ Two submodules:
 
 import logging
 import math
+import os
 from typing import Any
 
 import torch
@@ -303,27 +304,49 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
         self.action_out_proj = action_out_proj
         self.time_mlp = time_mlp
         self.config = config
-        # Image features and language token embeddings use DIFFERENT scaling
-        # factors in lerobot's reference, even though both end up calling it
-        # ``sqrt(hidden_size)``:
+        # Prefix embedding scales. Images enter UNSCALED; text gets exactly one
+        # factor of ``sqrt(hidden_size)``. Both are fixed by the checkpoint's
+        # convention, and both are easy to get wrong by reading lerobot's
+        # source without running it — the source lines say ``* sqrt(H)`` in
+        # places where the net effect is not ``* sqrt(H)``:
         #
-        #   * Images: ``embed_image`` returns
-        #     ``connector(siglip_features) * sqrt(hidden_size)``  -> scale = sqrt(H).
+        #   * Images: lerobot's ``embed_image`` does multiply by ``sqrt(H)``,
+        #     but only to cancel a ``/ sqrt(H)`` that transformers applies
+        #     inside ``get_image_features`` (transformers 5.3.0,
+        #     models/paligemma/modeling_paligemma.py:267-276). openpi instead
+        #     DELETED that division and does not multiply
+        #     (openpi/src/openpi/models_pytorch/gemma_pytorch.py:84-85). Net
+        #     result on both sides: the bare projector output. Our
+        #     ``Pi05SiglipEncoder.forward`` returns ``connector(features)``
+        #     with no division (components/siglip.py:53-56), so the correct
+        #     multiplier here is 1.0.
         #
-        #   * Text: lerobot's ``lang_embed_func`` does
-        #     ``embed_language_tokens(tokens) * sqrt(hidden_size)``, but
-        #     ``embed_language_tokens`` calls HF Gemma's
-        #     ``GemmaTextScaledWordEmbedding`` whose ``forward`` already
-        #     multiplies the raw lookup by an internal ``embed_scale =
-        #     sqrt(hidden_size)``. So the EFFECTIVE text scale is
-        #     ``sqrt(H) * sqrt(H) = H``, not ``sqrt(H)``.
+        #   * Text: lerobot's ``embed_prefix`` applies one ``sqrt(H)`` on top
+        #     of ``embed_language_tokens``. Whether that inner call ALSO
+        #     scales depends on the transformers version — HF's
+        #     ``GemmaTextScaledWordEmbedding`` multiplies internally, in which
+        #     case the effective factor would be ``H``. On the pinned version
+        #     it does NOT: measured against real weights,
+        #     ``embed_language_tokens(tokens) / nn.Embedding(tokens) == 1.0``
+        #     exactly, and ``embed_prefix_text / embed_language_tokens ==
+        #     sqrt(H)``. Our ``embed_tokens`` is a plain ``nn.Embedding``, so
+        #     one ``sqrt(H)`` is the whole story.
         #
-        # We use a plain ``nn.Embedding`` for ``embed_tokens`` (no internal
-        # scale), so we have to apply the full ``H`` factor manually here.
-        # Mismatching this produces a ~45x undersized text prefix and the
-        # action expert sees a wildly wrong context.
-        self._image_embed_scale = math.sqrt(config.hidden_size)
-        self._text_embed_scale = float(config.hidden_size)
+        # Do not re-derive these by reading lerobot alone; fit them against
+        # running weights. A least-squares fit of mstar's raw output onto
+        # lerobot's ``embed_prefix``, split into image and text rows, returns
+        # 1.0000 and 45.2548 (= sqrt(2048)) respectively.
+        #
+        # Getting these wrong is easy to miss: a per-token scalar is erased
+        # from every layer's *inputs* by RMSNorm, so layer 0 K/V still matches
+        # a correct reference bit-for-bit and only layer 1 onward diverges via
+        # the un-normalized residual stream. Pinned by
+        # test/pi05/test_prefix_embed_scales.py; the version-dependence above
+        # is guarded at runtime by ``assert_openpi_image_convention`` /
+        # ``assert_openpi_prefix_conventions`` in
+        # test/pi05/probe_mstar_vs_lerobot.py.
+        self._image_embed_scale = 1.0
+        self._text_embed_scale = math.sqrt(config.hidden_size)
 
         # Lazily allocated on first action Euler step, sized for the largest
         # captured batch. sincos_timestep_embedding fully overwrites this buffer
@@ -407,6 +430,18 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
     def get_cuda_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
     ) -> list[BasicBatchedCudaGraphConfig | FlashInferPackedCudaGraphConfig]:
+        # Debug escape hatch: run the whole node eagerly. Capture failures are
+        # silent (the runner logs a warning and falls back), so when server
+        # output diverges from a component-level reference this is the only
+        # way to tell "the graphs are wrong" from "the math underneath them is
+        # wrong" without editing code. Not used in production.
+        if os.environ.get("MSTAR_PI05_DISABLE_CUDA_GRAPHS", "0") == "1":
+            logger.warning(
+                "MSTAR_PI05_DISABLE_CUDA_GRAPHS=1 — skipping all Pi0.5 LLM graph "
+                "capture; prefill and action_gen will run eager. Debug only."
+            )
+            return []
+
         # Visibility check: log the shape that's about to be captured so it's
         # easy to confirm yaml-level Pi05Config overrides (e.g. action_horizon
         # for the DROID variant) flowed all the way through. The values here
@@ -441,7 +476,16 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
                         "ts": torch.zeros(1, device=device, dtype=torch.long)
                     }
                 ),
-                capture_batch_sizes=self.ACTION_GEN_CAPTURE_BATCH_SIZES
+                capture_batch_sizes=self.ACTION_GEN_CAPTURE_BATCH_SIZES,
+                # REQUIRED: every Euler step re-reads a FROZEN prefix and rewrites
+                # the same suffix pages (_preprocess_action_gen plans with
+                # write_store=False). The runner's post-replay advance_seq_lens()
+                # is unconditional — it adds the query length to BOTH seq_len and
+                # position_id_start — so leaving it on makes step i+1 attend to
+                # action_horizon more cached tokens that were never written, and
+                # shifts the suffix RoPE positions by the same amount.
+                # See cuda_graph_runner.py:1479-1485.
+                advance_seq_lens=False,
             ),
             FlashInferPackedCudaGraphConfig(
                 capture_graph_walk="prefill",
