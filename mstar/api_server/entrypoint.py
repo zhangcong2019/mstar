@@ -429,8 +429,14 @@ class APIServer:
                     with self.request_lock:
                         req = self.pending_requests.get(update.request_id)
                         if req is not None:
-                            req.profile.timing.preprocess_finish_time = \
+                            timing = req.profile.timing
+                            timing.preprocess_finish_time = \
                                 update.preprocess_finish_time
+                            timing.dequeue_time = update.dequeue_time
+                            timing.media_load_done = update.media_load_done
+                            timing.prompt_done = update.prompt_done
+                            timing.shm_store_done = update.shm_store_done
+                            timing.media_decode_time = update.media_decode_time
                             req.profile.inputs = update.inputs
 
                 for result_chunk in self.preprocess_worker.get_result_chunks():

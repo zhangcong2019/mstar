@@ -266,6 +266,11 @@ class PreprocessWorkerThread:
     ):
         tensors: NameToTensorList = {}
         input_metadata = {}
+        # Stage stamps for the profile. Taken unconditionally (a perf_counter
+        # call is ~50ns) so the code path is identical with and without
+        # --log-stats; only the reporting at the end is gated.
+        t_dequeue = time.perf_counter()
+        media_decode_time = 0.0
 
         # First, load raw modality tensors from file_paths (images, audio, video)
         # so they can be passed to process_prompt() below.
@@ -277,6 +282,7 @@ class PreprocessWorkerThread:
                 input_metadata[key] = []
 
                 for filepath in input.file_paths[modality]:
+                    _t_decode = time.perf_counter()
                     # ---- Image ----
                     if modality == "image":
                         out = self.model.load_image(filepath, self.device)
@@ -294,7 +300,9 @@ class PreprocessWorkerThread:
                         out = self.model.load_video(filepath, self.device)
                         tensors[key].append(out.data)
                         input_metadata[key].append(out.metadata)
+                    media_decode_time += time.perf_counter() - _t_decode
 
+        t_media_done = time.perf_counter()
 
         # Then, tokenize the prompt and let the model augment/transform the
         # tensors dict (e.g., Qwen3-Omni needs to compute pixel_values,
@@ -319,6 +327,8 @@ class PreprocessWorkerThread:
                 list(byte_data), dtype=torch.uint8, device=self.device
             )]
 
+        t_prompt_done = time.perf_counter()
+
         initial_signals = self.tensor_manager.store_and_return_tensor_info(
             request_id=input.request_id,
             tensors=tensors # dict(modality_input: list[tensors])
@@ -335,6 +345,8 @@ class PreprocessWorkerThread:
             self.tensor_manager.set_persist(
                 input.request_id, info.uuid, persist=True
             )
+
+        t_shm_done = time.perf_counter()
 
         self.request_model_kwargs[input.request_id] = input.model_kwargs or {}
         msg = ConductorMessage(
@@ -359,6 +371,11 @@ class PreprocessWorkerThread:
             self.profile_queue.put(DataWorkerProfile(
                 request_id=input.request_id,
                 preprocess_finish_time=time.perf_counter(),
+                dequeue_time=t_dequeue,
+                media_load_done=t_media_done,
+                prompt_done=t_prompt_done,
+                shm_store_done=t_shm_done,
+                media_decode_time=media_decode_time,
                 inputs=self._summarize_inputs(input),
             ))
 

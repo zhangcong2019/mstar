@@ -51,9 +51,24 @@ class DataWorkerProfile:
     """Profiling reported by the API-server data worker at preprocess finish:
     the timestamp at which the request was handed to the conductor and the
     per-modality sizes of the raw inputs. (The data worker's tx/rx are read
-    directly from its tensor manager at request completion, not via this.)"""
+    directly from its tensor manager at request completion, not via this.)
+
+    The intermediate stamps split the preprocess span into its stages. They are
+    all taken on the preprocess thread with the same clock as
+    ``preprocess_finish_time``, so ``recv_time -> dequeue_time`` isolates the
+    queue wait (the worker's 1ms idle poll) from the actual decode work that
+    follows it.
+    """
     request_id: str
     preprocess_finish_time: float | None = None  # time.perf_counter
+    dequeue_time: float | None = None       # picked off in_queue, work starts
+    media_load_done: float | None = None    # image/audio/video decode finished
+    prompt_done: float | None = None        # process_prompt (tokenize) finished
+    shm_store_done: float | None = None     # tensors registered into SHM
+    # Wall-clock spent inside ``Model.load_*`` calls, summed over every file.
+    # A single checkpoint cannot separate this from the surrounding loop when
+    # there are several files (pi0.5 sends 3 images), so it is accumulated.
+    media_decode_time: float = 0.0
     inputs: list[InputInfo] = field(default_factory=list)
 
 

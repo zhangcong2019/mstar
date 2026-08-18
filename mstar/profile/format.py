@@ -53,9 +53,26 @@ class GraphTiming:
     forward_time: float # actually from fwd start to end of postprocess
     preprocess_time: float # preprocess + prepare_inputs
     postprocess_time: float # CPU-level postprocess (minus async overlap)
+    # Absolute CLOCK_MONOTONIC bounds of this (node, walk)'s executions for the
+    # request: earliest start and latest end. The durations above say how long
+    # each node ran but not *when*, so the gaps between nodes — conductor
+    # dispatch, the cross-worker-graph handoff, the walk-transition round trip —
+    # are invisible without these. Comparable against the api-server and
+    # conductor stamps in RequestTiming because perf_counter is CLOCK_MONOTONIC
+    # (system-wide) on Linux; that cross-process comparison is already relied on
+    # for conductor_ingest_time / conductor_finish_time.
+    # 0.0 means "not stamped" (pre-existing profiles / engines that never ran a
+    # forward), and display skips those rather than plotting them at the epoch.
+    start_time: float = 0.0
+    end_time: float = 0.0
 
     def __add__(self, other: "GraphTiming"):
         assert self.node == other.node and self.graph_walk == other.graph_walk
+        # Durations accumulate; absolute bounds take the union. A repeated step
+        # (AR decode, a multi-iteration Loop) must report the span from its
+        # first start to its last end, not the sum of its endpoints.
+        starts = [t for t in (self.start_time, other.start_time) if t > 0.0]
+        ends = [t for t in (self.end_time, other.end_time) if t > 0.0]
         return GraphTiming(
             node=self.node,
             graph_walk=self.graph_walk,
@@ -64,18 +81,31 @@ class GraphTiming:
             forward_time=self.forward_time + other.forward_time,
             preprocess_time=self.preprocess_time + other.preprocess_time,
             postprocess_time=self.postprocess_time + other.postprocess_time,
+            start_time=min(starts) if starts else 0.0,
+            end_time=max(ends) if ends else 0.0,
         )
 
 
 @dataclass
 class RequestTiming:
     recv_time: float | None = None # all are time.perf_counter
+    # --- preprocess sub-stages (data worker thread) ---
+    # These sit between recv_time and preprocess_finish_time and split that
+    # span into queue-wait / media decode / tokenize / SHM store.
+    dequeue_time: float | None = None
+    media_load_done: float | None = None
+    prompt_done: float | None = None
+    shm_store_done: float | None = None
     preprocess_finish_time: float | None = None
     conductor_ingest_time: float | None = None
     first_chunk_time: float | None = None
     last_chunk_time: float | None = None
     conductor_finish_time: float | None = None
     finish_time: float | None = None
+    # Summed wall-clock inside Model.load_* across all input files. Not a
+    # checkpoint — it is a subset of (dequeue_time -> media_load_done), broken
+    # out because a single file loop cannot be split by checkpoints alone.
+    media_decode_time: float = 0.0
 
 
 @dataclass

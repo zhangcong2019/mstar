@@ -94,6 +94,11 @@ class WorkerProfileInfo:
                 forward_time=fwd_end - fwd_start,
                 preprocess_time=fwd_start - start,
                 postprocess_time=end_time - fwd_end,
+                # Keep the absolute bounds, not just the durations: the gaps
+                # *between* node executions (conductor dispatch, walk
+                # transitions) are only recoverable from these.
+                start_time=start,
+                end_time=end_time,
             )
             rid_timings = self.per_rid_graph_timings.setdefault(rid, {})
             if (node, walk) in rid_timings:

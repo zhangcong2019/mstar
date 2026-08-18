@@ -26,6 +26,67 @@ def _fmt_ms(seconds: float) -> str:
     return f"{ms:.2f}" if ms < 10 else f"{ms:.1f}"
 
 
+def _append_execution_timeline(
+    lines: list[str], prof: RequestProfile, rule: str
+) -> None:
+    """Render the worker-side execution timeline with the gaps called out.
+
+    The graph-timings table above says how long each node ran; this says *when*,
+    which is what turns "the conductor window was 47ms but the nodes only
+    account for 39ms" into an attributed 8ms of orchestration. Each gap is one
+    of: conductor dispatch, a cross-worker-graph handoff, or a walk transition
+    round-tripping through the conductor process.
+
+    Requires the absolute stamps on GraphTiming; silently skips when they are
+    absent (0.0), so profiles from a worker that predates them still render.
+    """
+    spans = sorted(
+        (g for g in prof.graph_timings if g.start_time > 0.0 and g.end_time > 0.0),
+        key=lambda g: g.start_time,
+    )
+    if not spans:
+        return
+
+    t = prof.timing
+    lines.append(rule)
+    lines.append(" Execution timeline (gaps = orchestration):")
+
+    # Wide enough for "gap: conductor ingest → <node>/<walk>" without pushing
+    # the millisecond column out of alignment with the blocks above.
+    label_w = 44
+    prev_end = None
+    prev_label = None
+    # Anchor the head of the timeline to the conductor's ingest stamp so the
+    # dispatch latency before the first node is attributed rather than hidden.
+    if t.conductor_ingest_time is not None:
+        prev_end = t.conductor_ingest_time
+        prev_label = "conductor ingest"
+
+    for gt in spans:
+        label = f"{gt.node}/{gt.graph_walk}"
+        if prev_end is not None:
+            gap = gt.start_time - prev_end
+            # Negative means genuine overlap (concurrent batches, speculation),
+            # not a clock problem — label it so it is not read as a stall.
+            tag = "gap" if gap >= 0 else "overlap"
+            lines.append(
+                f"   {tag + ': ' + prev_label + ' → ' + label:<{label_w}}"
+                f" {abs(gap) * 1e3:8.1f} ms"
+            )
+        lines.append(
+            f"   {'run: ' + label + (f' (x{gt.exec_count})' if gt.exec_count > 1 else ''):<{label_w}}"
+            f" {_ms(gt.start_time, gt.end_time)}"
+        )
+        prev_end = gt.end_time
+        prev_label = label
+
+    if t.conductor_finish_time is not None and prev_end is not None:
+        lines.append(
+            f"   {'gap: ' + prev_label + ' → conductor done':<{label_w}}"
+            f" {(t.conductor_finish_time - prev_end) * 1e3:8.1f} ms"
+        )
+
+
 def pretty_print_profile(prof: RequestProfile, filename=None):
     """Render a single request's profile.
 
@@ -70,6 +131,17 @@ def pretty_print_profile(prof: RequestProfile, filename=None):
         ("conductor done", t.conductor_finish_time),
         ("finish", t.finish_time),
     ]
+    # The preprocess sub-stages are rendered as their own indented block rather
+    # than folded into the main list, so the top-level timeline stays a stable
+    # six-line summary regardless of whether the finer stamps are present.
+    preprocess_stages = [
+        ("recv", t.recv_time),
+        ("dequeued", t.dequeue_time),
+        ("media decoded", t.media_load_done),
+        ("prompt tokenized", t.prompt_done),
+        ("stored to shm", t.shm_store_done),
+        ("preprocess done", t.preprocess_finish_time),
+    ]
     present = [(label, ts) for label, ts in checkpoints if ts is not None]
     # Some checkpoints race — e.g. the api server's ``last chunk`` and the
     # conductor's ``done`` signal arrive in either order — so order segments by
@@ -86,6 +158,24 @@ def pretty_print_profile(prof: RequestProfile, filename=None):
         lines.append(f"   {'total':<40} {_ms(present[0][1], present[-1][1])}")
     else:
         lines.append(" Timeline: (no timing recorded)")
+
+    # ---- preprocess breakdown --------------------------------------------
+    # Splits "recv -> preprocess done" into queue wait / decode / tokenize /
+    # SHM store. All stamps come from the one data-worker thread, so unlike the
+    # main timeline these are guaranteed monotonic and need no re-sorting.
+    pre_present = [(label, ts) for label, ts in preprocess_stages if ts is not None]
+    if len(pre_present) >= 3:  # >=3 means at least one sub-stage, not just the ends
+        lines.append(rule)
+        lines.append(" Preprocess breakdown:")
+        for (a_label, a_ts), (b_label, b_ts) in zip(
+            pre_present, pre_present[1:], strict=False
+        ):
+            lines.append(f"   {a_label + ' → ' + b_label:<40} {_ms(a_ts, b_ts)}")
+        if t.media_decode_time:
+            lines.append(
+                f"   {'(of which Model.load_* calls)':<40} "
+                f"{t.media_decode_time * 1e3:8.1f} ms"
+            )
 
     # ---- per-node graph timings ------------------------------------------
     # Grouped by node with aligned columns so values stack and scan vertically.
@@ -117,6 +207,7 @@ def pretty_print_profile(prof: RequestProfile, filename=None):
                 + _cell(gt.preprocess_time, n)
                 + _cell(gt.postprocess_time, n)
             )
+        _append_execution_timeline(lines, prof, rule)
         lines.append(
             "\n   * post overlaps the next step / another in-flight batch under"
         )
