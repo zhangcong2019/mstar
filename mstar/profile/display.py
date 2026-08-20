@@ -26,6 +26,35 @@ def _fmt_ms(seconds: float) -> str:
     return f"{ms:.2f}" if ms < 10 else f"{ms:.1f}"
 
 
+def _append_breakdown(
+    lines: list[str],
+    rule: str,
+    title: str,
+    stages: list[tuple[str, float | None]],
+    extra: list[tuple[str, float]] | None = None,
+) -> None:
+    """Render an indented sub-block splitting one top-level stage into its parts.
+
+    ``stages`` is an ordered list of ``(label, timestamp)``; consecutive pairs
+    that are both present become a line. Unlike the main timeline these stamps
+    are taken in program order on a single thread, so they need no re-sorting.
+
+    Skipped entirely unless at least three stamps survive, since two would just
+    restate the top-level line. ``extra`` holds already-computed durations that
+    aren't checkpoints (e.g. time summed inside a loop), appended as-is.
+    """
+    present = [(label, ts) for label, ts in stages if ts is not None]
+    if len(present) < 3:
+        return
+
+    lines.append(rule)
+    lines.append(f" {title}:")
+    for (a_label, a_ts), (b_label, b_ts) in zip(present, present[1:], strict=False):
+        lines.append(f"   {a_label + ' → ' + b_label:<40} {_ms(a_ts, b_ts)}")
+    for label, seconds in extra or ():
+        lines.append(f"   {label:<40} {seconds * 1e3:8.1f} ms")
+
+
 def _append_execution_timeline(
     lines: list[str], prof: RequestProfile, rule: str
 ) -> None:
@@ -123,6 +152,11 @@ def pretty_print_profile(prof: RequestProfile, filename=None):
     # labelled stage. Missing checkpoints (e.g. conductor-side) collapse so the
     # surrounding stages still join up.
     checkpoints = [
+        # Anchoring at asgi entry rather than recv makes ``total`` comparable to
+        # the client's measured E2E: recv is stamped only once the handler calls
+        # submit_request, i.e. after the body has been received, parsed, and the
+        # uploads written to disk.
+        ("asgi entry", t.asgi_entry_time),
         ("recv", t.recv_time),
         ("preprocess done", t.preprocess_finish_time),
         ("conductor ingest", t.conductor_ingest_time),
@@ -131,9 +165,15 @@ def pretty_print_profile(prof: RequestProfile, filename=None):
         ("conductor done", t.conductor_finish_time),
         ("finish", t.finish_time),
     ]
-    # The preprocess sub-stages are rendered as their own indented block rather
-    # than folded into the main list, so the top-level timeline stays a stable
-    # six-line summary regardless of whether the finer stamps are present.
+    # The sub-stages below are rendered as their own indented blocks rather than
+    # folded into the main list, so the top-level timeline stays a stable short
+    # summary regardless of whether the finer stamps are present.
+    ingress_stages = [
+        ("asgi entry", t.asgi_entry_time),
+        ("handler (recv+parse)", t.handler_entry_time),
+        ("files saved", t.files_saved_time),
+        ("submit", t.recv_time),
+    ]
     preprocess_stages = [
         ("recv", t.recv_time),
         ("dequeued", t.dequeue_time),
@@ -159,23 +199,21 @@ def pretty_print_profile(prof: RequestProfile, filename=None):
     else:
         lines.append(" Timeline: (no timing recorded)")
 
-    # ---- preprocess breakdown --------------------------------------------
-    # Splits "recv -> preprocess done" into queue wait / decode / tokenize /
-    # SHM store. All stamps come from the one data-worker thread, so unlike the
-    # main timeline these are guaranteed monotonic and need no re-sorting.
-    pre_present = [(label, ts) for label, ts in preprocess_stages if ts is not None]
-    if len(pre_present) >= 3:  # >=3 means at least one sub-stage, not just the ends
-        lines.append(rule)
-        lines.append(" Preprocess breakdown:")
-        for (a_label, a_ts), (b_label, b_ts) in zip(
-            pre_present, pre_present[1:], strict=False
-        ):
-            lines.append(f"   {a_label + ' → ' + b_label:<40} {_ms(a_ts, b_ts)}")
-        if t.media_decode_time:
-            lines.append(
-                f"   {'(of which Model.load_* calls)':<40} "
-                f"{t.media_decode_time * 1e3:8.1f} ms"
-            )
+    # ---- ingress / preprocess breakdowns ----------------------------------
+    # Splits "asgi entry -> recv" into body-receive+parse / upload write, and
+    # "recv -> preprocess done" into queue wait / decode / tokenize / SHM store.
+    _append_breakdown(lines, rule, "HTTP ingress breakdown", ingress_stages)
+    _append_breakdown(
+        lines,
+        rule,
+        "Preprocess breakdown",
+        preprocess_stages,
+        extra=(
+            [("(of which Model.load_* calls)", t.media_decode_time)]
+            if t.media_decode_time
+            else None
+        ),
+    )
 
     # ---- per-node graph timings ------------------------------------------
     # Grouped by node with aligned columns so values stack and scan vertically.

@@ -88,6 +88,20 @@ class GraphTiming:
 
 @dataclass
 class RequestTiming:
+    # --- HTTP ingress (uvicorn event loop) ---
+    # Everything before ``recv_time``, which is stamped only once the handler
+    # calls submit_request. Without these the profile silently starts several ms
+    # after the client's clock did, so ``total`` undershot the measured E2E.
+    #
+    # asgi_entry_time is taken in raw ASGI middleware, i.e. before the request
+    # body is read and before FastAPI resolves the Form/File dependencies.
+    # handler_entry_time is the first line of the handler, i.e. after the
+    # multipart body has been fully received and parsed -- that parse happens
+    # during dependency resolution, so the span between these two cannot be
+    # split any further from inside the handler.
+    asgi_entry_time: float | None = None
+    handler_entry_time: float | None = None
+    files_saved_time: float | None = None  # uploads written to upload_dir
     recv_time: float | None = None # all are time.perf_counter
     # --- preprocess sub-stages (data worker thread) ---
     # These sit between recv_time and preprocess_finish_time and split that

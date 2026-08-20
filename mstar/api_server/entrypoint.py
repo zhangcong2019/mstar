@@ -258,6 +258,9 @@ class APIServer:
         model_kwargs: dict | None = None,
         streaming: bool = True,
         request_id: str | None = None,
+        asgi_entry_time: float | None = None,
+        handler_entry_time: float | None = None,
+        files_saved_time: float | None = None,
     ) -> str:
         """Build a :class:`NewRequestConductor` and send it to the conductor.
 
@@ -265,6 +268,12 @@ class APIServer:
         caller it is used as-is (useful for deterministic-noise debugging,
         since the conductor's per-request seed is derived from
         ``hash(request_id)``); otherwise a fresh uuid4 is generated.
+
+        The three ``*_time`` arguments are optional HTTP-ingress stamps taken by
+        the caller before it could reach this method; they are recorded on the
+        profile and are otherwise inert. Callers that don't have them (the
+        OpenAI-compatible router, tests) simply omit them, and the ingress
+        breakdown is then skipped at display time.
         """
         if request_id is None:
             request_id = str(uuid.uuid4())
@@ -281,7 +290,12 @@ class APIServer:
                 output_modalities=output_modalities,
                 profile=RequestProfile(
                     rid=request_id,
-                    timing=RequestTiming(recv_time=time.perf_counter()),
+                    timing=RequestTiming(
+                        asgi_entry_time=asgi_entry_time,
+                        handler_entry_time=handler_entry_time,
+                        files_saved_time=files_saved_time,
+                        recv_time=time.perf_counter(),
+                    ),
                 ),
             )
 
@@ -655,6 +669,28 @@ class APIServer:
 # FastAPI application
 # ------------------------------------------------------------------
 
+class _IngressStamp:
+    """Stamp request arrival before the body is read, for latency accounting.
+
+    Deliberately a raw ASGI app rather than ``@app.middleware("http")``: the
+    latter is ``BaseHTTPMiddleware``, which wraps every request in an anyio task
+    group and an extra queue hop. That overhead lands inside the very span we
+    are trying to measure, in a process whose event loop already shares the GIL
+    with the message thread and the preprocess worker. This adds one dict write.
+
+    Handlers read the stamp off ``request.scope``; a missing key just means the
+    stamp is absent (direct ASGI calls in tests), never an error.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            scope["mstar_asgi_entry"] = time.perf_counter()
+        await self.app(scope, receive, send)
+
+
 app = FastAPI(
     title="mstar API",
     description="Multimodal Inference API",
@@ -666,6 +702,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Outermost layer, so the stamp precedes CORS and routing as well as the body
+# read. add_middleware prepends, so this must come after the CORS registration.
+app.add_middleware(_IngressStamp)
 
 api_server: APIServer | None = None
 
@@ -705,6 +744,12 @@ async def generate(
             deterministic-noise debugging because the conductor seeds its
             per-request RNG via ``hash(request_id)``.
     """
+    # First statement in the handler: by now uvicorn has read the whole body off
+    # the socket and FastAPI has parsed the multipart form to resolve the Form /
+    # File parameters above, so this closes the "receive + parse" span opened by
+    # _IngressStamp.
+    handler_entry_time = time.perf_counter()
+
     if api_server is None:
         raise HTTPException(status_code=503, detail="Server not ready")
 
@@ -725,6 +770,7 @@ async def generate(
             content = await f.read()
             await run_in_threadpool(save_path.write_bytes, content)
             file_paths.setdefault(modality, []).append(str(save_path))
+    files_saved_time = time.perf_counter()
 
     # --- resolve input modalities --------------------------------
     if input_modalities is not None:
@@ -746,6 +792,9 @@ async def generate(
             model_kwargs=parsed_kwargs,
             streaming=streaming,
             request_id=request_id,
+            asgi_entry_time=request.scope.get("mstar_asgi_entry"),
+            handler_entry_time=handler_entry_time,
+            files_saved_time=files_saved_time,
         )
 
         if streaming:
