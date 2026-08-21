@@ -25,7 +25,7 @@ from mstar.graph.base import GraphEdge, GraphNode
 from mstar.graph.graph_io import format_graph_edge_list
 from mstar.graph.loop_indices import NestedLoopIndices
 from mstar.model.base import Model, WorkerGraph
-from mstar.profile.worker import WorkerProfileInfo
+from mstar.profile.worker import OpChain, WorkerProfileInfo, bind_op_recorder, record_op
 from mstar.streaming.stream_buffer import StreamBuffer
 from mstar.utils.ipc_format import (
     ConductorMessage,
@@ -415,6 +415,8 @@ class Worker:
 
     def _add_new_request(self, body: NewRequest) -> None:
         logger.debug("Worker %s received request %s", self.worker_id, body.request_id)
+        if self.enable_prof:
+            self.profile_info.stamp_dispatch(body.request_id, "worker_recv_time")
         now = _time.monotonic()
         for node_name in self.engine_manager.lru_tracked_nodes():
             self._last_active[(body.request_id, node_name)] = now
@@ -447,6 +449,11 @@ class Worker:
             graph_walk=body.request_info.graph_walk
         )
         self.wakeup_event.register_futures(futures)
+        if self.enable_prof:
+            # The reads are queued on the h2d stream, not complete: the inputs
+            # only report ready once the CUDA event fires, which is the
+            # h2d_queued -> inputs_ready segment.
+            self.profile_info.stamp_dispatch(body.request_id, "h2d_queued_time")
 
         # Signal-only edges (tensor_info is None) can be processed immediately
         signal_only = [
@@ -759,6 +766,11 @@ class Worker:
         self.wakeup_event.drain()
         ready = self.tensor_manager.get_ready_tensors()
         for request_id, edges in ready.items():
+            if self.enable_prof:
+                # First-touch: the initial inputs' h2d copies have landed, so
+                # the node can now be scheduled. Later walks re-enter here for
+                # their own edges and are ignored by stamp_dispatch.
+                self.profile_info.stamp_dispatch(request_id, "inputs_ready_time")
             # Separate streaming edges from normal edges
             streaming = [e for e in edges if e.is_streaming]
             normal = [e for e in edges if not e.is_streaming]
@@ -1073,6 +1085,7 @@ class Worker:
                     stream_tokens_consumed=stream_consumed,
                     output_loop_indices=self.worker_graphs_manager.get_output_loop_indices(request_id),
                     graph_timings=self.profile_info.per_rid_graph_timings.get(request_id, {}),
+                    dispatch_timing=self.profile_info.get_dispatch(request_id),
                     rx_info=self.tensor_manager.get_rx_info(request_id),
                     tx_info=self.tensor_manager.get_tx_info(request_id),
                 ),
@@ -1130,10 +1143,19 @@ class Worker:
                     )
                     self._reset_skip_plan_flags(spec_node_batch)
                     return False
-            return engine.pre_plan_for_batch(
-                spec_node_batch,
-                prev_completion_event=None,
-            )
+            # Bind explicitly: this runs on the plan_executor thread, and a
+            # ContextVar set on the main/GPU thread does not propagate into a
+            # ThreadPoolExecutor worker. Without this the pre-planned
+            # ``cache.plan_attention`` would go unattributed — which reads as
+            # "planning is free" rather than "planning moved off the critical
+            # path", a materially different conclusion.
+            with bind_op_recorder(
+                spec_node_batch.exec_timings if self.enable_prof else None
+            ):
+                return engine.pre_plan_for_batch(
+                    spec_node_batch,
+                    prev_completion_event=None,
+                )
         except Exception:
             logger.exception("Worker %s: plan_executor pre-plan failed", self.worker_id)
             self._reset_skip_plan_flags(spec_node_batch)
@@ -1219,7 +1241,14 @@ class Worker:
                 synchronize=False,
             )
         try:
-            output = engine.execute_with_max_batch_size(node_batch)
+            # Bind this batch as the op recorder for the GPU thread, so the
+            # record_op() sites inside the engine / cache manager / graph runner
+            # attribute themselves to it. Unbound (and therefore free) when
+            # profiling is off.
+            with bind_op_recorder(
+                node_batch.exec_timings if self.enable_prof else None
+            ):
+                output = engine.execute_with_max_batch_size(node_batch)
             if torch.cuda.is_available():
                 event = torch.cuda.Event()
                 event.record(torch.cuda.default_stream(self.device))
@@ -1630,7 +1659,9 @@ class Worker:
     ):
         if self.enable_nvtx:
             range_push("worker.postprocess.cleanup_inputs", synchronize=False)
+        op_chain = OpChain()
         self._cleanup_consumed_inputs(batch_N.batch)
+        op_chain.mark("worker.postprocess.cleanup_inputs")
         if self.enable_nvtx:
             range_pop(synchronize=False)
             range_push("worker.postprocess.pending_loop_stops", synchronize=False)
@@ -1672,6 +1703,7 @@ class Worker:
             ) for rid in batch_N.node_batch.request_ids
         }
 
+        op_chain.mark("worker.postprocess.pending_loop_stops")
         if self.enable_nvtx:
             range_pop(synchronize=False)
             range_push("worker.postprocess.update_lru", synchronize=False)
@@ -1681,6 +1713,7 @@ class Worker:
         for rid in batch_N.node_batch.request_ids:
             self._last_active[(rid, batch_N.node_name)] = t
 
+        op_chain.mark("worker.postprocess.update_lru")
         if self.enable_nvtx:
             range_pop(synchronize=False)
             range_push("worker.postprocess.synchronize_completion_event", synchronize=False)
@@ -1691,7 +1724,11 @@ class Worker:
             if output.completion_event is not None:
                 if self.enable_nvtx:
                     range_push("worker.postprocess.completion_event_sync", synchronize=False)
-                output.completion_event.synchronize()
+                # The one op here that is a genuine GPU wait rather than CPU
+                # work: it absorbs whatever of batch N's execution is still
+                # outstanding.
+                with record_op("worker.postprocess.completion_event_sync"):
+                    output.completion_event.synchronize()
                 if self.enable_nvtx:
                     range_pop(synchronize=False)
             else:
@@ -1700,6 +1737,7 @@ class Worker:
         if self.enable_prof:
             batch_N.node_batch.exec_timings.fwd_end = time.perf_counter()
 
+        op_chain.mark("worker.postprocess.synchronize_completion_event")
         if self.enable_nvtx:
             range_pop(synchronize=False)
             range_push("worker.postprocess.check_stop", synchronize=False)
@@ -1715,6 +1753,7 @@ class Worker:
         cpu_output = self._prematerialize_for_check_stop(output)
         new_stops = engine.check_stop_for_batch(batch_N.node_batch, cpu_output)
 
+        op_chain.mark("worker.postprocess.check_stop")
         if self.enable_nvtx:
             range_pop(synchronize=False)
             range_push("worker.postprocess.stop_loops", synchronize=False)
@@ -1764,6 +1803,7 @@ class Worker:
                     )
                 )
 
+        op_chain.mark("worker.postprocess.stop_loops")
         if self.enable_nvtx:
             range_pop(synchronize=False)
             range_push("worker.postprocess.route_outputs", synchronize=False)
@@ -1825,10 +1865,14 @@ class Worker:
                     rid, per_request_uuids[rid], routed_edges
                 )
 
+        op_chain.mark("worker.postprocess.route_outputs")
         if self.enable_nvtx:
             range_pop(synchronize=False)
             range_push("worker.postprocess.register_outputs", synchronize=False)
         self._register_outputs(batch_N.batch, routing_per_request)
+        # Last mark: register_end below snapshots the batch's ops, so anything
+        # stamped after that point would not reach the profile.
+        op_chain.mark("worker.postprocess.register_outputs")
 
         # send outputs
         if self.enable_nvtx:
@@ -2357,7 +2401,12 @@ class Worker:
                     if not output.allocation_failed:
                         if self.enable_nvtx:
                             range_push("worker.postprocess_batch", synchronize=False)
-                        self._postprocess_batch(pending, output)
+                        # Postprocess runs on the main loop, not the GPU thread,
+                        # so it needs its own binding to reach batch N's ops.
+                        with bind_op_recorder(
+                            pending.node_batch.exec_timings if self.enable_prof else None
+                        ):
+                            self._postprocess_batch(pending, output)
                         if self.enable_nvtx:
                             range_pop(synchronize=False)
 
@@ -2428,6 +2477,13 @@ class Worker:
                 # advance_seq_lens.
                 fallthrough_advance_event = threading.Event()
                 node_batch.metadata["advance_event"] = fallthrough_advance_event
+                if self.enable_prof:
+                    # Batch is built and about to cross to the GPU thread. A
+                    # request's FIRST batch always comes through here (the
+                    # speculative path only ever re-schedules an in-flight
+                    # request), so this is the initial dispatch's last stamp.
+                    for request_id in node_batch.request_ids:
+                        self.profile_info.stamp_dispatch(request_id, "scheduled_time")
                 future = gpu_executor.submit(
                     self._execute_on_gpu_thread, batch, node_batch,
                     None, fallthrough_advance_event,

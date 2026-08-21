@@ -45,6 +45,37 @@ class RxInfo:
 
 
 @dataclass
+class OpTiming:
+    """One named operation's cost inside a node execution.
+
+    Populated at the call sites that already carry NVTX ranges (the names match
+    those ranges verbatim, e.g. ``cache.plan_attention`` / ``cg.replay``), so
+    the profiler and an nsys trace share one taxonomy. These are CPU wall
+    spans that can overlap GPU execution, so they do **not** sum into
+    :class:`GraphTiming`'s ``total_time`` — ``max_time`` is kept because a
+    repeated op's worst iteration is usually the interesting one.
+    """
+    name: str
+    count: int = 0
+    total_time: float = 0.0  # seconds
+    max_time: float = 0.0  # seconds
+
+    def update(self, seconds: float) -> None:
+        self.count += 1
+        self.total_time += seconds
+        self.max_time = max(self.max_time, seconds)
+
+    def __add__(self, other: "OpTiming") -> "OpTiming":
+        assert self.name == other.name
+        return OpTiming(
+            name=self.name,
+            count=self.count + other.count,
+            total_time=self.total_time + other.total_time,
+            max_time=max(self.max_time, other.max_time),
+        )
+
+
+@dataclass
 class GraphTiming:
     node: str
     graph_walk: str
@@ -65,6 +96,9 @@ class GraphTiming:
     # forward), and display skips those rather than plotting them at the epoch.
     start_time: float = 0.0
     end_time: float = 0.0
+    # name -> OpTiming for the operations timed inside this (node, walk)'s
+    # executions. Empty when profiling is off or the engine timed nothing.
+    ops: dict[str, OpTiming] = field(default_factory=dict)
 
     def __add__(self, other: "GraphTiming"):
         assert self.node == other.node and self.graph_walk == other.graph_walk
@@ -73,6 +107,9 @@ class GraphTiming:
         # first start to its last end, not the sum of its endpoints.
         starts = [t for t in (self.start_time, other.start_time) if t > 0.0]
         ends = [t for t in (self.end_time, other.end_time) if t > 0.0]
+        ops = dict(self.ops)
+        for name, op in other.ops.items():
+            ops[name] = ops[name] + op if name in ops else op
         return GraphTiming(
             node=self.node,
             graph_walk=self.graph_walk,
@@ -83,6 +120,7 @@ class GraphTiming:
             postprocess_time=self.postprocess_time + other.postprocess_time,
             start_time=min(starts) if starts else 0.0,
             end_time=max(ends) if ends else 0.0,
+            ops=ops,
         )
 
 
@@ -123,9 +161,53 @@ class RequestTiming:
 
 
 @dataclass
+class DispatchTiming:
+    """Checkpoints along the dispatch path, i.e. inside the timeline's first gap.
+
+    The execution timeline shows ``conductor ingest -> <first node>`` as a
+    single unlabelled gap; on pi05 that is the largest gap in the request and
+    spans four processes' worth of work (conductor request construction, the
+    zmq hop, the worker's request registration, the input H2D copies, and
+    scheduling). These stamps split it.
+
+    All are ``time.perf_counter()`` and cross-process comparable — the same
+    CLOCK_MONOTONIC assumption ``conductor_ingest_time`` already relies on.
+    ``None`` means "not stamped", so old profiles and non-profiling paths
+    render as before instead of plotting at the epoch.
+
+    The worker-side stamps are **first-touch only**: later graph walks reuse
+    the request's already-registered inputs, so overwriting them would report
+    the last walk's transition rather than the initial dispatch.
+    """
+    # --- conductor (mstar/conductor/conductor.py::_do_ingest_request) ---
+    args_built_time: float | None = None  # partition states + initial fwd args ready
+    sent_time: float | None = None  # last NewRequest handed to the communicator
+    # --- worker ---
+    worker_recv_time: float | None = None  # top of _add_new_request
+    h2d_queued_time: float | None = None  # input arena reads queued on the h2d stream
+    inputs_ready_time: float | None = None  # h2d events observed complete
+    scheduled_time: float | None = None  # batch built, about to be submitted to the GPU thread
+
+    def merge_from(self, other: "DispatchTiming") -> None:
+        """Fill unset fields from ``other``; already-set fields win.
+
+        The conductor merges each worker's report as it arrives, and a worker
+        reports on every walk completion. First writer wins so the initial
+        dispatch is what survives.
+        """
+        for f in (
+            "args_built_time", "sent_time", "worker_recv_time",
+            "h2d_queued_time", "inputs_ready_time", "scheduled_time",
+        ):
+            if getattr(self, f) is None:
+                setattr(self, f, getattr(other, f))
+
+
+@dataclass
 class RequestProfile:
     rid: str
     timing: RequestTiming = field(default_factory=RequestTiming)
+    dispatch: DispatchTiming = field(default_factory=DispatchTiming)
     graph_timings: list[GraphTiming] = field(default_factory=list)
     rx_info: list[RxInfo] = field(default_factory=list)
     tx_info: list[TxInfo] = field(default_factory=list)

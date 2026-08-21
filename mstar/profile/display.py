@@ -55,6 +55,60 @@ def _append_breakdown(
         lines.append(f"   {label:<40} {seconds * 1e3:8.1f} ms")
 
 
+def _append_dispatch_breakdown(
+    lines: list[str], prof: RequestProfile, rule: str
+) -> None:
+    """Split the timeline's "conductor ingest → first node" gap into its parts.
+
+    That gap is the dispatch path: the conductor building forward-pass args and
+    sending NewRequest, the message crossing to the worker, the input H2D copies
+    being queued and completing, and the worker scheduling the batch. The
+    segments here sum to that gap, which is the check that the stamps line up.
+
+    Cross-process stamps are comparable because ``perf_counter`` is
+    CLOCK_MONOTONIC, which is system-wide — the same assumption the
+    ``conductor ingest`` checkpoint already relies on.
+    """
+    d = prof.dispatch
+    if d is None:
+        return
+    # The first node execution closes the gap; without it the segments have no
+    # endpoint to reconcile against.
+    starts = [g.start_time for g in prof.graph_timings if g.start_time > 0.0]
+    stages = [
+        ("conductor ingest", prof.timing.conductor_ingest_time),
+        ("args built", d.args_built_time),
+        ("sent to worker", d.sent_time),
+        ("worker received", d.worker_recv_time),
+        ("h2d queued", d.h2d_queued_time),
+        ("inputs ready", d.inputs_ready_time),
+        ("batch scheduled", d.scheduled_time),
+        ("first node exec", min(starts) if starts else None),
+    ]
+    _append_breakdown(
+        lines, rule, "Dispatch breakdown (expands the first timeline gap)", stages
+    )
+
+
+def _append_node_ops(lines: list[str], ops: dict, indent: str) -> None:
+    """Render a node execution's named sub-operation costs, largest first.
+
+    These come from the same call sites as the NVTX ranges of the same names, so
+    an nsys trace and this table describe the same spans.
+    """
+    if not ops:
+        return
+    lines.append(f"{indent}ops (CPU, ms — may overlap GPU, not additive):")
+    for op in sorted(ops.values(), key=lambda o: o.total_time, reverse=True):
+        lines.append(
+            # Wide enough for the longest name in the taxonomy
+            # ("worker.postprocess.completion_event_sync") so the count and
+            # millisecond columns stay aligned.
+            f"{indent}  {op.name:<42} n={op.count:<5}"
+            f" {_fmt_ms(op.total_time):>8}  (max {_fmt_ms(op.max_time)})"
+        )
+
+
 def _append_execution_timeline(
     lines: list[str], prof: RequestProfile, rule: str
 ) -> None:
@@ -245,6 +299,7 @@ def pretty_print_profile(prof: RequestProfile, filename=None):
                 + _cell(gt.preprocess_time, n)
                 + _cell(gt.postprocess_time, n)
             )
+            _append_node_ops(lines, gt.ops, "       ")
         _append_execution_timeline(lines, prof, rule)
         lines.append(
             "\n   * post overlaps the next step / another in-flight batch under"
@@ -252,6 +307,7 @@ def pretty_print_profile(prof: RequestProfile, filename=None):
         lines.append(
             "     speculative scheduling, so it is not necessarily additive."
         )
+        _append_dispatch_breakdown(lines, prof, rule)
 
     # ---- tensor transfer (rx / tx) ---------------------------------------
     if prof.rx_info or prof.tx_info:

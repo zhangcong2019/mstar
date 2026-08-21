@@ -412,6 +412,7 @@ class APIServer:
                                 req.profile.timing.conductor_finish_time = \
                                     message.body.conductor_finish_time
                                 req.profile.graph_timings = list(message.body.graph_timings.values())
+                                req.profile.dispatch = message.body.dispatch_timing
                                 # Conductor-merged worker-side transfers; extend
                                 # so they combine with the data worker's own
                                 # tx/rx (applied from the profile-update queue).

@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 
 from mstar.graph.base import GraphEdge
 from mstar.graph.loop_indices import NestedLoopIndices
-from mstar.profile.format import InputInfo, RxInfo, TxInfo
+from mstar.profile.format import DispatchTiming, InputInfo, RxInfo, TxInfo
 from mstar.profile.worker import GraphTimings
 
 
@@ -35,6 +35,9 @@ class RequestComplete:
     conductor_ingest_time: float
     conductor_finish_time: float
     graph_timings: GraphTimings = field(default_factory=dict)
+    # Conductor + worker dispatch checkpoints, splitting the timeline's
+    # "conductor ingest -> first node" gap.
+    dispatch_timing: DispatchTiming = field(default_factory=DispatchTiming)
     rx_info: list[RxInfo] = field(default_factory=list)
     tx_info: list[TxInfo] = field(default_factory=list)
 

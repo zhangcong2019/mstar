@@ -4,7 +4,7 @@ from enum import Enum, IntEnum
 from mstar.conductor.request_info import CurrentForwardPassInfo, PerLabelSeqInfo
 from mstar.graph.base import GraphEdge, TensorPointerInfo
 from mstar.graph.loop_indices import NestedLoopIndices
-from mstar.profile.format import RxInfo, TxInfo
+from mstar.profile.format import DispatchTiming, RxInfo, TxInfo
 from mstar.profile.worker import GraphTimings
 
 
@@ -134,6 +134,9 @@ class WorkerGraphsDone(MessageBody):
     stream_tokens_consumed: dict[str, int] = field(default_factory=dict)  # edge_name -> tokens consumed from stream
     output_loop_indices: dict[str, NestedLoopIndices] = field(default_factory=dict)
     graph_timings: GraphTimings = field(default_factory=dict)
+    # Worker-side dispatch checkpoints; the conductor merges these into the
+    # request's own, first writer winning (see DispatchTiming.merge_from).
+    dispatch_timing: DispatchTiming = field(default_factory=DispatchTiming)
     rx_info: list[RxInfo] = field(default_factory=list)
     tx_info: list[TxInfo] = field(default_factory=list)
 

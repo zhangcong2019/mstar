@@ -29,7 +29,7 @@ from mstar.engine.kv_store import KVCacheConfig
 from mstar.graph.base import GraphEdge, NodeAndGraphWalk, TensorPointerInfo
 from mstar.graph.loop_indices import NestedLoopIndices
 from mstar.model.base import ForwardPassArgs, Model, WorkerGraph
-from mstar.profile.format import RxInfo, TxInfo
+from mstar.profile.format import DispatchTiming, RxInfo, TxInfo
 from mstar.profile.worker import GraphTimings
 from mstar.utils.ipc_format import (
     ConductorMessageType,
@@ -179,6 +179,10 @@ class RequestData:
     # stamped.
     conductor_ingest_time: float = 0.0
     conductor_finish_time: float = 0.0
+    # Dispatch-path checkpoints between conductor_ingest_time and the first
+    # node execution: the conductor's own two stamps, plus the worker's,
+    # merged in as WorkerGraphsDone messages arrive.
+    dispatch_timing: DispatchTiming = field(default_factory=DispatchTiming)
     graph_timings: GraphTimings = field(default_factory=dict)
     # Tensor-transport profiling merged across workers. Keyed so repeated
     # WorkerGraphsDone updates (cumulative per worker) replace rather than
@@ -740,6 +744,13 @@ class Conductor:
             )
             partition_fwd_args[p.name] = fwd_args
 
+        if self.enable_prof:
+            # Everything above is per-request Python construction (worker
+            # assignment, partition/streaming/sharding state, initial forward
+            # args) and sits in the timeline's first gap. Stamp the boundary so
+            # it can be told apart from the send and the worker-side work.
+            request_data.dispatch_timing.args_built_time = time.perf_counter()
+
         # Send NewRequest to each worker with the appropriate partition's inputs
         for worker_id, worker_graph_ids in worker_to_worker_graph_ids.items():
             # Determine which partition this worker serves
@@ -782,6 +793,11 @@ class Conductor:
                         body=message,
                     ),
                 )
+
+        if self.enable_prof:
+            # After the last send: the span from args_built covers building and
+            # pickling one NewRequest per (worker, partition) pair.
+            request_data.dispatch_timing.sent_time = time.perf_counter()
 
     def _resolve_worker_partition(
         self, worker_graph_ids: list[str],
@@ -861,6 +877,7 @@ class Conductor:
                     conductor_ingest_time=request_data.conductor_ingest_time,
                     conductor_finish_time=request_data.conductor_finish_time,
                     graph_timings=request_data.graph_timings,
+                    dispatch_timing=request_data.dispatch_timing,
                     rx_info=list(request_data.rx_info.values()),
                     tx_info=list(request_data.tx_info.values()),
                 )
@@ -888,6 +905,7 @@ class Conductor:
         partition_name = body.partition_name
         if self.enable_prof:
             request_data.graph_timings.update(body.graph_timings)
+            request_data.dispatch_timing.merge_from(body.dispatch_timing)
             for rx in body.rx_info:
                 request_data.rx_info[(rx.source_entity, rx.dest_entity, rx.edge_name)] = rx
             for tx in body.tx_info:

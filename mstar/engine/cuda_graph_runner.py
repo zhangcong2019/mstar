@@ -42,7 +42,7 @@ from mstar.engine.cuda_graph_config import (
 )
 from mstar.engine.kv_store import KVCacheConfig, PagedAllocationManager
 from mstar.model.submodule_base import ARNodeInputs, ARNodeSubmodule, ModelInputsFromEngine, NodeSubmodule
-from mstar.profile.worker import ExecTimings
+from mstar.profile.worker import ExecTimings, op_end, op_start
 from mstar.utils.profiler import mark, range_pop, range_push
 from mstar.utils.sampling import Sampler, SamplerBuffers, SamplingConfig, make_sampler_from_buffers
 
@@ -1375,6 +1375,7 @@ class CudaGraphRunner:
             # --- Step 2: Pad inputs to padded_bs and re-plan via preprocess ---
             if self.enable_nvtx:
                 range_push("cg.preprocess_replan", synchronize=False)
+            replan_t0 = op_start()
             if self.enable_nvtx:
                 range_push("cg.preprocess_replan.pad_inputs", synchronize=False)
             real_inputs = list(inputs)
@@ -1420,18 +1421,21 @@ class CudaGraphRunner:
             )
             if self.enable_nvtx:
                 range_pop(synchronize=False)
+            op_end("cg.preprocess_replan", replan_t0)
             if self.enable_nvtx:
                 range_pop(synchronize=False)
 
             # --- Step 3: Copy real packed tensors into static buffers ---
             if self.enable_nvtx:
                 range_push("cg.copy_inputs", synchronize=False)
+            copy_t0 = op_start()
             for k in static_input_keys:
                 real_val = real_inputs.get(k)
                 if real_val is None or not isinstance(real_val, torch.Tensor):
                     continue
                 static_buf = preprocessed[k]
                 static_buf[:real_val.shape[0]].copy_(real_val)
+            op_end("cg.copy_inputs", copy_t0)
             if self.enable_nvtx:
                 range_pop(synchronize=False)
                 range_pop(synchronize=False)
@@ -1456,7 +1460,11 @@ class CudaGraphRunner:
                 launch_started_event.set()
             if exec_timings is not None:
                 exec_timings.fwd_start = time.perf_counter()
+            # CPU-side launch span only: replay() returns once the graph is
+            # enqueued, so this is the driver submit cost, not GPU execution.
+            replay_t0 = op_start()
             graph.replay()
+            op_end("cg.replay", replay_t0)
             if self.enable_nvtx:
                 range_pop(synchronize=False)
                 range_pop(synchronize=False)
@@ -1476,6 +1484,7 @@ class CudaGraphRunner:
                 range_push("gpu_thread.postprocess", synchronize=False)
             if self.enable_nvtx:
                 range_push("cg.advance_seq_lens", synchronize=False)
+            advance_t0 = op_start()
             # Frozen-prefix denoise walks re-read a fixed prefix and overwrite the
             # same tail pages every step, so they opt out of the advance (it would
             # grow the prefix across steps and corrupt attention).
@@ -1483,6 +1492,7 @@ class CudaGraphRunner:
                 for label in config_labels:
                     static_cm.set_active_label(label)
                     static_cm.advance_seq_lens()
+            op_end("cg.advance_seq_lens", advance_t0)
             if self.enable_nvtx:
                 range_pop(synchronize=False)
 
@@ -1499,6 +1509,7 @@ class CudaGraphRunner:
             # --- Step 6: Sample logits and remap dummy → real outputs ---
             if self.enable_nvtx:
                 range_push("cg.sample_and_remap", synchronize=False)
+            sample_t0 = op_start()
             outputs = self._sample_and_remap(
                 request_ids=request_ids,
                 dummy_rids=dummy_rids,
@@ -1508,6 +1519,7 @@ class CudaGraphRunner:
                 submodule=submodule,
                 inputs=inputs,
             )
+            op_end("cg.sample_and_remap", sample_t0)
             if self.enable_nvtx:
                 range_pop(synchronize=False)
 
@@ -1603,6 +1615,7 @@ class CudaGraphRunner:
             # --- Step 2: Build padded per-request inputs and re-plan via preprocess ---
             if self.enable_nvtx:
                 range_push("cg.preprocess_replan", synchronize=False)
+            replan_t0 = op_start()
             if self.enable_nvtx:
                 range_push("cg.preprocess_replan.pad_inputs", synchronize=False)
             # Unlike basic_matched, prefill captures don't expose a capture_template
@@ -1655,12 +1668,14 @@ class CudaGraphRunner:
             )
             if self.enable_nvtx:
                 range_pop(synchronize=False)
+            op_end("cg.preprocess_replan", replan_t0)
             if self.enable_nvtx:
                 range_pop(synchronize=False)
 
             # --- Step 3: Copy real packed tensors into static buffers ---
             if self.enable_nvtx:
                 range_push("cg.copy_inputs", synchronize=False)
+            copy_t0 = op_start()
             config_idx = self.capture_configs.index(graph_data.config)
             for k in static_input_keys:
                 real_val = real_packed.get(k)
@@ -1672,6 +1687,7 @@ class CudaGraphRunner:
                 # the right axis of the original-layout view.
                 seq_dim = self._static_buffer_seq_dims.get((config_idx, k), 0)
                 static_buf.narrow(seq_dim, 0, real_val.shape[seq_dim]).copy_(real_val)
+            op_end("cg.copy_inputs", copy_t0)
             if self.enable_nvtx:
                 range_pop(synchronize=False)
                 range_pop(synchronize=False)
@@ -1689,7 +1705,11 @@ class CudaGraphRunner:
                 launch_started_event.set()
             if exec_timings is not None:
                 exec_timings.fwd_start = time.perf_counter()
+            # CPU-side launch span only: replay() returns once the graph is
+            # enqueued, so this is the driver submit cost, not GPU execution.
+            replay_t0 = op_start()
             graph.replay()
+            op_end("cg.replay", replay_t0)
             if self.enable_nvtx:
                 range_pop(synchronize=False)
                 range_pop(synchronize=False)
@@ -1706,6 +1726,7 @@ class CudaGraphRunner:
                 range_push("gpu_thread.postprocess", synchronize=False)
             if self.enable_nvtx:
                 range_push("cg.advance_seq_lens", synchronize=False)
+            advance_t0 = op_start()
             # Frozen-prefix denoise walks re-read a fixed prefix and overwrite the
             # same tail pages every step, so they opt out of the advance (it would
             # grow the prefix across steps and corrupt attention).
@@ -1719,6 +1740,7 @@ class CudaGraphRunner:
                     for label in config_labels:
                         static_cm.set_active_label(label)
                         static_cm.advance_seq_lens()
+            op_end("cg.advance_seq_lens", advance_t0)
             if self.enable_nvtx:
                 range_pop(synchronize=False)
 
@@ -1728,6 +1750,7 @@ class CudaGraphRunner:
             # --- Step 6: Sample logits and remap dummy → real outputs ---
             if self.enable_nvtx:
                 range_push("cg.sample_and_remap", synchronize=False)
+            sample_t0 = op_start()
             outputs = self._sample_and_remap(
                 request_ids=request_ids,
                 dummy_rids=dummy_rids,
@@ -1737,6 +1760,7 @@ class CudaGraphRunner:
                 submodule=submodule,
                 inputs=inputs,
             )
+            op_end("cg.sample_and_remap", sample_t0)
             if self.enable_nvtx:
                 range_pop(synchronize=False)
 

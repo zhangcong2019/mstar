@@ -12,6 +12,7 @@ from mstar.engine.kv_store import (
     KVRequestState,
     PagedAllocationManager,
 )
+from mstar.profile.worker import op_end, op_start
 from mstar.utils.flashinfer_utils import FlashInferDecodeWrapper, FlashInferPrefillWrapper
 
 logger = logging.getLogger(__name__)
@@ -707,6 +708,7 @@ class FlashInferCacheManager(BatchedCacheManager):
 
         if self.enable_nvtx:
             range_push("cache.plan_attention", synchronize=False)
+        op_t0 = op_start()
         try:
             effective_label = label if label is not None else self._active_label()
             if effective_label in self._pre_planned_labels:
@@ -733,6 +735,7 @@ class FlashInferCacheManager(BatchedCacheManager):
                 label=label,
             )
         finally:
+            op_end("cache.plan_attention", op_t0)
             if self.enable_nvtx:
                 range_pop(synchronize=False)
 
@@ -1311,6 +1314,7 @@ class DenseGenCacheManager(FlashInferCacheManager):
 
         if self.enable_nvtx:
             range_push("cache.plan_attention", synchronize=False)
+        op_t0 = op_start()
         try:
             # Lean dense generation-attention path: the gen K/V is never
             # written to pages and attention is one varlen FA3 over the
@@ -1325,6 +1329,7 @@ class DenseGenCacheManager(FlashInferCacheManager):
             ps.write_store = write_store
             ps.dense_gen = self._build_dense_gen_plan([effective_label], seq_lens)
         finally:
+            op_end("cache.plan_attention", op_t0)
             if self.enable_nvtx:
                 range_pop(synchronize=False)
 
