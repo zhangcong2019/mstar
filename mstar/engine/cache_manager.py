@@ -126,6 +126,42 @@ class _PlanState:
     dense_gen: dict | None = None
 
 
+@dataclass(frozen=True)
+class PrePlanSignature:
+    """What a pre-plan actually planned, so the consumer can verify it.
+
+    ``pre_plan_for_batch`` runs on the plan_executor thread ahead of the
+    batch it targets, which means it has to *predict* the plan inputs the
+    submodule's ``preprocess`` will later ask for. For BASIC_BATCHED decode
+    that prediction is trivially right (the per-request seq_len is a capture
+    -time constant), but for packed prefill it is derived from tensor shapes
+    the speculative batch has not materialized yet, and a wrong prediction
+    would otherwise be *silent*: ``plan_attention`` would short-circuit on
+    the label flag and the captured graph would run against a plan built for
+    the wrong sequence lengths or the wrong causality.
+
+    So the pre-plan records its inputs here and the consuming
+    ``plan_attention`` compares before honoring the skip. A mismatch costs
+    one wasted off-thread plan and falls back to planning inline — the same
+    behaviour as never having pre-planned at all.
+    """
+    seq_lens: tuple[int, ...]
+    is_causal: bool
+    dtype: "torch.dtype | None"
+
+    def matches(
+        self,
+        seq_lens: list[int] | None,
+        is_causal: bool,
+        dtype: "torch.dtype | None",
+    ) -> bool:
+        return (
+            self.seq_lens == tuple(seq_lens or ())
+            and self.is_causal == is_causal
+            and self.dtype == dtype
+        )
+
+
 class WorkspaceBufferManager:
     def __init__(
         self, size, device
@@ -224,6 +260,12 @@ class BatchedCacheManager(ABC):
         # first regardless of whether that label was the one pre-planned, so
         # only one of N labels got the overlap benefit.
         self._pre_planned_labels: set[str] = set()
+        # label -> what pre_plan_for_batch planned for that label. Checked by
+        # plan_attention before it honors the ``_pre_planned_labels`` skip, so
+        # a mis-predicted pre-plan degrades to an inline plan instead of
+        # silently running the graph against the wrong plan. Populated and
+        # cleared in lockstep with ``_pre_planned_labels``.
+        self._pre_plan_signatures: dict[str, PrePlanSignature] = {}
         # CUDA event recorded on the plan-overlap stream after the pre-planned
         # plan() calls completed. The captured graph's replay must wait on
         # this before reading any wrapper's static buffers (the pre-plan
@@ -718,15 +760,44 @@ class FlashInferCacheManager(BatchedCacheManager):
                 # for this iter's seq_lens. We only need to record ps.seq_lens
                 # / ps.write_store on the matching label so downstream
                 # run_attention sees them.
+                #
+                # ...but only if the pre-plan actually planned what we're being
+                # asked for. The pre-plan predicts its inputs off-thread (see
+                # PrePlanSignature); honoring the flag unconditionally would
+                # turn a mis-prediction into wrong attention rather than a
+                # missed optimization.
                 self._pre_planned_labels.discard(effective_label)
-                ps = self._plan_states.get(effective_label)
-                if ps is not None:
-                    ps.seq_lens = seq_lens
-                    ps.write_store = write_store
+                signature = self._pre_plan_signatures.pop(effective_label, None)
+                if signature is not None and signature.matches(
+                    seq_lens, is_causal, dtype
+                ):
+                    ps = self._plan_states.get(effective_label)
+                    if ps is not None:
+                        ps.seq_lens = seq_lens
+                        ps.write_store = write_store
+                    if self.enable_nvtx:
+                        range_push("cache.plan_attention.skipped_pre_planned", synchronize=False)
+                        range_pop(synchronize=False)
+                    return
+                # Mismatch: fall through and plan inline. The rejected pre-plan
+                # wrote this label's wrapper buffers on the plan_stream, and the
+                # inline plan below writes them on the default stream — two
+                # streams, no ordering between them, so the stale pre-plan
+                # values could land last. Join the streams before overwriting.
+                if self._plan_done_event is not None and torch.cuda.is_available():
+                    torch.cuda.default_stream(self.device).wait_event(
+                        self._plan_done_event
+                    )
+                    self._plan_done_event = None
+                logger.warning(
+                    "Pre-plan for label %r did not match the requested plan "
+                    "(planned %s, requested seq_lens=%s is_causal=%s dtype=%s); "
+                    "planning inline. This is safe but the pre-plan was wasted.",
+                    effective_label, signature, seq_lens, is_causal, dtype,
+                )
                 if self.enable_nvtx:
-                    range_push("cache.plan_attention.skipped_pre_planned", synchronize=False)
+                    range_push("cache.plan_attention.pre_plan_rejected", synchronize=False)
                     range_pop(synchronize=False)
-                return
             self._plan_attention_impl(
                 seq_lens=seq_lens,
                 dtype=dtype,

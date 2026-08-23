@@ -87,6 +87,20 @@ class BasicBatchedCudaGraphConfig(CudaGraphConfig):
         capture_forward_method: str = "forward_batched",
         advance_seq_lens: bool = True,
         caps_eager_batch_size: bool = True,
+        # Causality of the attention this walk's preprocess plans, when it is
+        # knowable at capture time. Only consumed by off-thread pre-planning
+        # (``CudaGraphRunner.pre_plan_for_batch``), which must reproduce the
+        # submodule's ``plan_attention(is_causal=...)`` exactly — a wrong value
+        # is wrong attention, not a slow path.
+        #
+        # ``None`` means undeclared. That's fine for ordinary AR decode
+        # (``input_seq_len == 1``), which lands on FlashInfer's DECODE wrapper
+        # whose plan() takes no causal argument at all. A multi-token capture
+        # (e.g. Pi0.5 action_gen, input_seq_len=action_horizon) routes to the
+        # PREFILL wrapper instead, where leaving this None makes pre-planning
+        # refuse the batch and plan inline rather than guess. Declare it to get
+        # the overlap back.
+        causal_attention: bool | None = None,
     ):
         super().__init__(
             capture_graph_walk=capture_graph_walk,
@@ -100,6 +114,7 @@ class BasicBatchedCudaGraphConfig(CudaGraphConfig):
             caps_eager_batch_size=caps_eager_batch_size,
         )
         self.single_request_inputs = single_request_inputs
+        self.causal_attention = causal_attention
 
     def get_config_type(self) -> CudaGraphConfigType:
         return CudaGraphConfigType.BASIC_BATCHED

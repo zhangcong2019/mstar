@@ -507,6 +507,18 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
                 # shifts the suffix RoPE positions by the same amount.
                 # See cuda_graph_runner.py:1479-1485.
                 advance_seq_lens=False,
+                # NOT declaring ``causal_attention`` here is deliberate, even
+                # though _preprocess_action_gen plans is_causal=False and
+                # declaring it would let pre_plan_for_batch move this walk's
+                # ~1.7 ms plan off the critical path. Causality is only half of
+                # what the pre-plan would have to reproduce: this walk also
+                # plans ``write_store=False`` (frozen prefix, suffix pages
+                # rewritten every Euler step), and pre_plan_for_batch has no
+                # write_store surface — it would plan write_store=True and
+                # allocate/advance store pages the real plan never asked for.
+                # Leaving it undeclared makes the pre-plan refuse this walk and
+                # plan inline, which is correct. Declare it only together with a
+                # write_store surface on pre_plan_for_batch.
             ),
             FlashInferPackedCudaGraphConfig(
                 capture_graph_walk="prefill",
@@ -536,6 +548,34 @@ class Pi05LLMSubmodule(ARNodeSubmodule):
                 fwd_info=fwd_info,
             )
         raise ValueError(f"Unknown Pi0.5 LLM graph walk: {graph_walk!r}")
+
+    def predict_input_seq_lens(self, batch) -> list[int] | None:
+        """Prefill token counts from input shapes, for packed pre-planning.
+
+        ``_prepare_inputs_prefill`` concatenates ``img_emb`` and the embedded
+        ``text_inputs`` along dim 0, so the prefix length is
+        ``img_emb.shape[0] + text_ids.shape[0]`` — a function of shapes only,
+        even though the embedding *values* aren't known until the vit output
+        lands. That's what lets us plan attention on the plan_stream while the
+        vit graph is still replaying.
+
+        Only ``prefill`` is answered here: ``action_gen`` is a BASIC_BATCHED
+        capture whose per-request length is 1 and is already pre-planned
+        through the capture config, and any other walk gets the safe ``None``.
+        """
+        if batch.graph_walk != "prefill":
+            return None
+        seq_lens: list[int] = []
+        for rid in batch.request_ids:
+            tensors = batch.per_request_input_tensors.get(rid) or {}
+            img = tensors.get("img_emb") or []
+            txt = tensors.get("text_inputs") or []
+            if not img or not txt:
+                return None
+            if img[0].ndim < 1 or txt[0].ndim < 1:
+                return None
+            seq_lens.append(int(img[0].shape[0]) + int(txt[0].shape[0]))
+        return seq_lens or None
 
     def _prepare_inputs_prefill(
         self,

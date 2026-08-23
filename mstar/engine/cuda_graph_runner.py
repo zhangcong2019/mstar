@@ -28,6 +28,7 @@ from torch import nn
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.engine.cache_manager import (
     BatchedCacheManager,
+    PrePlanSignature,
     WorkspaceBufferManager,
     create_cache_manager,
 )
@@ -1068,6 +1069,8 @@ class CudaGraphRunner:
         per_request_info: dict[str, CurrentForwardPassInfo] | None = None,
         prev_completion_event: "torch.cuda.Event | None" = None,
         slot: int | None = None,
+        num_tokens: int | None = None,
+        seq_lens: list[int] | None = None,
     ) -> bool:
         """Pre-plan FlashInfer attention into the inactive double-buffer slot.
 
@@ -1087,21 +1090,37 @@ class CudaGraphRunner:
         ``prev_completion_event`` is still accepted for API symmetry but
         ignored — kept so callers can be slot-agnostic.
 
+        ``num_tokens`` / ``seq_lens`` are for packed (prefill-style) captures,
+        whose token count is a property of the batch rather than of the
+        capture: pass both to pre-plan a packed graph. Omit both for
+        BASIC_BATCHED, where the per-request seq_len is a capture-time
+        constant and is derived from the config.
+
+        Whatever is planned here is recorded as a :class:`PrePlanSignature`
+        so the consuming ``plan_attention`` can reject a mis-prediction
+        rather than run the graph against the wrong plan.
+
         Returns True if pre-planning was applied; False otherwise (caller's
         GPU thread plans inline).
         """
         from mstar.utils.profiler import range_pop, range_push
 
         real_bs = len(request_ids)
-        # num_tokens is derivable from the captured BASIC_BATCHED config —
-        # don't hardcode it from real_bs (works today only because AR decode
-        # has input_seq_len=1; would silently mismatch for any future
-        # multi-token-per-request decode/spec capture).
-        key = self._get_basic_batched_key_for(
-            graph_walk=graph_walk,
-            requires_cfg=requires_cfg,
-            batch_size=real_bs,
-        )
+        if num_tokens is None:
+            # num_tokens is derivable from the captured BASIC_BATCHED config —
+            # don't hardcode it from real_bs (works today only because AR decode
+            # has input_seq_len=1; would silently mismatch for any future
+            # multi-token-per-request decode/spec capture).
+            key = self._get_basic_batched_key_for(
+                graph_walk=graph_walk,
+                requires_cfg=requires_cfg,
+                batch_size=real_bs,
+            )
+        else:
+            key = self._get_key_for(
+                batch_size=real_bs, num_tokens=num_tokens,
+                graph_walk=graph_walk, requires_cfg=requires_cfg,
+            )
         if key is None:
             return False
 
@@ -1109,6 +1128,29 @@ class CudaGraphRunner:
         config = graph_data.config
         if not graph_data.slots:
             return False
+
+        # Causality has to match what the submodule's preprocess will ask for,
+        # because it feeds wrapper.plan(causal=...) and a wrong value is wrong
+        # attention, not a slow path. Packed configs declare it; BASIC_BATCHED
+        # does not, so it is only safe there when the plan lands on the DECODE
+        # wrapper (per-request seq_len == 1), whose plan() takes no causal
+        # argument at all. A multi-token BASIC_BATCHED capture — e.g. Pi0.5's
+        # action_gen, input_seq_len=action_horizon, which needs is_causal=False
+        # — routes to the PREFILL wrapper, where guessing would silently
+        # produce a causal plan for a bidirectional walk. Refuse instead.
+        is_causal = getattr(config, "causal_attention", None)
+        if is_causal is None:
+            single = getattr(config, "single_request_inputs", None)
+            per_req = getattr(single, "input_seq_len", None)
+            if per_req != 1:
+                logger.debug(
+                    "Skipping pre-plan for %s/%s: BASIC_BATCHED capture with "
+                    "input_seq_len=%d routes to the prefill wrapper, whose "
+                    "causality the config does not declare.",
+                    graph_walk, key.bs, per_req,
+                )
+                return False
+            is_causal = True
         if slot is None:
             slot = 0
         slot %= len(graph_data.slots)
@@ -1142,22 +1184,38 @@ class CudaGraphRunner:
         # respect natural FIFO ordering, so a single plan_done_event after
         # the last call covers every label's writes.
         config_labels = config.labels
-        # Per-request token count comes from the captured config — the same
-        # ``input_seq_len`` that ``_capture_one_basic_batched`` used to size
-        # ``total_tokens = bs * input_seq_len``. Don't hardcode 1; today AR
-        # decode happens to be 1, but multi-token-per-request decode/spec
-        # captures (e.g. tree-spec) would silently mis-plan with [1]*bs.
-        per_req_seq_len = config.single_request_inputs.input_seq_len
+        padded_bs = len(saved_request_ids)
+        if seq_lens is None:
+            # Per-request token count comes from the captured config — the same
+            # ``input_seq_len`` that ``_capture_one_basic_batched`` used to size
+            # ``total_tokens = bs * input_seq_len``. Don't hardcode 1; today AR
+            # decode happens to be 1, but multi-token-per-request decode/spec
+            # captures (e.g. tree-spec) would silently mis-plan with [1]*bs.
+            plan_seq_lens = [config.single_request_inputs.input_seq_len] * padded_bs
+        else:
+            # Packed captures pad with ZERO-length slots, not with copies of the
+            # per-request length: ``_zero_padding_input`` sets input_seq_len=0 so
+            # the padding slots contribute nothing to qo_indptr. The submodule's
+            # preprocess will pass exactly this list, so match it or the
+            # signature check will (correctly) reject the pre-plan.
+            if len(seq_lens) > padded_bs:
+                return False
+            plan_seq_lens = list(seq_lens) + [0] * (padded_bs - len(seq_lens))
+        signature = PrePlanSignature(
+            seq_lens=tuple(plan_seq_lens),
+            is_causal=is_causal,
+            dtype=self.autocast_dtype,
+        )
         try:
             static_cm.request_ids = list(request_ids) + saved_request_ids[len(request_ids):]
-            seq_lens = [per_req_seq_len] * len(saved_request_ids)
             if plan_stream is not None:
                 with torch.cuda.stream(plan_stream):
                     for label_name in config_labels:
                         static_cm.active_labels = {rid: label_name for rid in request_ids}
                         static_cm.plan_attention(
-                            seq_lens=seq_lens,
+                            seq_lens=plan_seq_lens,
                             dtype=self.autocast_dtype,
+                            is_causal=is_causal,
                             label=label_name,
                         )
                 plan_done_event = torch.cuda.Event()
@@ -1166,11 +1224,15 @@ class CudaGraphRunner:
                 for label_name in config_labels:
                     static_cm.active_labels = {rid: label_name for rid in request_ids}
                     static_cm.plan_attention(
-                        seq_lens=seq_lens,
+                        seq_lens=plan_seq_lens,
                         dtype=self.autocast_dtype,
+                        is_causal=is_causal,
                         label=label_name,
                     )
             static_cm._pre_planned_labels = set(config_labels)
+            static_cm._pre_plan_signatures = {
+                label_name: signature for label_name in config_labels
+            }
             static_cm._plan_done_event = plan_done_event
         finally:
             static_cm.request_ids = saved_request_ids
@@ -1185,26 +1247,35 @@ class CudaGraphRunner:
         requires_cfg: bool,
         batch_size: int,
         slot: int | None = None,
+        num_tokens: int | None = None,
     ) -> None:
-        """Clear the slot-local ``_pre_planned_labels`` and
-        ``_plan_done_event`` set by ``pre_plan_for_batch`` for the same
-        (key, slot). Used by the worker to recover from speculation
-        drops/failures: drop only the targeted slot's pre-plan state
-        rather than wiping every captured graph's slots across every
-        engine — the latter would stomp any concurrent in-flight
-        pre-plan whose flags have not yet been consumed by its matching
-        replay (currently impossible because plan_executor.max_workers=1,
-        but a latent footgun if concurrency is raised).
+        """Clear the slot-local ``_pre_planned_labels``,
+        ``_pre_plan_signatures`` and ``_plan_done_event`` set by
+        ``pre_plan_for_batch`` for the same (key, slot). Used by the worker
+        to recover from speculation drops/failures: drop only the targeted
+        slot's pre-plan state rather than wiping every captured graph's
+        slots across every engine — the latter would stomp any concurrent
+        in-flight pre-plan whose flags have not yet been consumed by its
+        matching replay (currently impossible because
+        plan_executor.max_workers=1, but a latent footgun if concurrency
+        is raised).
 
-        BASIC_BATCHED-only (paired with ``pre_plan_for_batch``); the key
-        is derived from ``(graph_walk, requires_cfg, batch_size)`` via the
-        captured config so callers don't need to know ``num_tokens``.
+        ``num_tokens`` mirrors ``pre_plan_for_batch``: omit it for
+        BASIC_BATCHED (the key is derived from the captured config), pass it
+        for packed captures. It MUST match what the pre-plan used, or this
+        clears the wrong slot and leaves the stale flags in place.
         """
-        key = self._get_basic_batched_key_for(
-            graph_walk=graph_walk,
-            requires_cfg=requires_cfg,
-            batch_size=batch_size,
-        )
+        if num_tokens is None:
+            key = self._get_basic_batched_key_for(
+                graph_walk=graph_walk,
+                requires_cfg=requires_cfg,
+                batch_size=batch_size,
+            )
+        else:
+            key = self._get_key_for(
+                batch_size=batch_size, num_tokens=num_tokens,
+                graph_walk=graph_walk, requires_cfg=requires_cfg,
+            )
         if key is None:
             return
         graph_data = self.graphs.get(key)
@@ -1216,6 +1287,11 @@ class CudaGraphRunner:
         slot_data = graph_data.slots[slot]
         cm = slot_data.static_cache_manager
         cm._pre_planned_labels.clear()
+        # getattr: cache-manager stand-ins in tests (and any external
+        # implementation predating the signature handshake) may not carry it.
+        signatures = getattr(cm, "_pre_plan_signatures", None)
+        if signatures is not None:
+            signatures.clear()
         cm._plan_done_event = None
 
         # pre_plan_for_batch allocates pages on the slot's tail dummy rids
@@ -1566,10 +1642,11 @@ class CudaGraphRunner:
         contents; non-attention compute over them is wasted work, not a correctness
         issue. State swap / advance_seq_lens / output remap mirror _run_basic_matched.
 
-        ``slot_data`` selects one of the captured double-buffer slots.
-        Prefill paths don't speculate or pre-plan today, so slot alternation
-        for these is just round-robin — perf-neutral but consistent with the
-        decode path's bookkeeping.
+        ``slot_data`` selects one of the captured double-buffer slots. Packed
+        captures participate in pre-planning when the caller supplies
+        ``num_tokens``/``seq_lens`` (see ``pre_plan_for_batch``); when nothing
+        pre-planned this batch, slot alternation is just round-robin —
+        perf-neutral but consistent with the decode path's bookkeeping.
         """
         real_bs = len(request_ids)
         padded_bs = key.bs
@@ -1694,6 +1771,14 @@ class CudaGraphRunner:
                 mark("gpu_thread.preprocess_end")
 
             # --- Step 4: Replay ---
+            # If pre-plan was applied for this batch, the wrapper's static
+            # buffers were written on the plan_stream. Make the default stream
+            # wait on plan_done_event before replay reads them. Mirrors
+            # _run_basic_batched; required for packed pre-plan to be safe.
+            plan_done_event = getattr(static_cm, "_plan_done_event", None)
+            if plan_done_event is not None:
+                torch.cuda.default_stream(self.device).wait_event(plan_done_event)
+                static_cm._plan_done_event = None
             if self.enable_nvtx:
                 mark("gpu_thread.cuda_graph_start")
                 range_push("gpu_thread.cuda_graph", synchronize=False)

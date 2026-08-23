@@ -394,6 +394,28 @@ class NodeSubmodule(torch.nn.Module):
             self._cached_cuda_graph_walks = walks
         return batch.graph_walk in self._cached_cuda_graph_walks
 
+    def predict_input_seq_lens(self, batch: NodeBatch) -> list[int] | None:
+        """Per-request ``input_seq_len`` for ``batch``, from shapes alone.
+
+        Optional hook for pre-planning packed (prefill-style) captures. The
+        pre-plan runs on the worker's ``plan_executor`` thread *before* the
+        batch reaches ``prepare_inputs``, so it cannot use the real
+        ``ARNodeInputs.input_seq_len`` — but a packed capture's FlashInfer plan
+        needs the per-request token counts. Submodules whose token count is a
+        function of the input tensor *shapes* (rather than their values) can
+        report it here and get their plan overlapped with the previous node's
+        replay.
+
+        Return ``None`` (the default) when the count isn't knowable without
+        materializing inputs; the batch then plans inline as before. An
+        incorrect answer is safe but wasteful: ``plan_attention`` verifies the
+        pre-plan against a :class:`PrePlanSignature` and re-plans inline on
+        mismatch. Must not run GPU work or mutate state — it may execute
+        concurrently with a replay on another thread.
+        """
+        del batch
+        return None
+
     def postprocess(
         self, request_id: str,
         request_info: CurrentForwardPassInfo,

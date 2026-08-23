@@ -42,6 +42,35 @@ from mstar.utils.sampling import Sampler, SamplingConfig
 logger = logging.getLogger(__name__)
 
 
+# Whether packed (prefill-style) captures may participate in pre-planning.
+#
+# The runner side is implemented and unit-tested (``pre_plan_for_batch``
+# accepts num_tokens/seq_lens, plans a zero-padded tail, and records a
+# PrePlanSignature the consumer verifies), but two holes make it unsafe to
+# turn on for a walk whose plan allocates KV pages — which is every packed
+# prefill walk today:
+#
+#   1. No ``write_store`` surface. Pi0.5's ``_preprocess_prefill`` plans with
+#      the default ``write_store=True``, so planning *allocates and advances
+#      store pages*. ``pre_plan_for_batch`` can't express that, and
+#      ``reset_pre_plan_state_for_slot`` clears the flags without releasing
+#      what the pre-plan allocated — so every dropped or signature-rejected
+#      pre-plan leaks pages until the pool wedges.
+#   2. PrePlanSignature is shape-only, by design, so it cannot tell a stale
+#      pre-plan from a fresh one: two requests with the same prefix length
+#      produce identical signatures, and an unconsumed pre-plan left on a slot
+#      would be honored for the *next* batch, replaying the captured graph
+#      against another request's page tables. Needs batch identity (request
+#      ids / a monotonic generation) in the signature.
+#
+# Fix both before flipping this. Measurement note: with it on, prefill's
+# ``pre`` did not drop (~1.9 ms, ``cache.plan_attention`` still present)
+# because the vit -> prefill transition never produced a speculation for the
+# pre-plan to ride, so there is no latency being left on the table by
+# keeping this off — the speculation gate in ``Worker`` is the real blocker.
+ENABLE_PACKED_PRE_PLAN = False
+
+
 # Multiple nodes may share a KV cache
 @dataclass
 class KVManagement:
@@ -1119,6 +1148,36 @@ class KVCacheEngine(BaseEngine):
                 result[rid] = stops
         return result
 
+    def _predicted_seq_lens(self, batch: NodeBatch) -> list[int] | None:
+        """Ask the batch's submodule for packed per-request token counts.
+
+        Returns ``None`` for submodules that don't implement the hook (the
+        base class default) or that decline for this walk — callers then fall
+        back to the BASIC_BATCHED key derivation, i.e. the pre-double-buffer
+        behaviour. Failures are swallowed: this is a pure optimisation hint on
+        the dispatch path and must never be able to fail a batch.
+
+        Currently returns ``None`` unconditionally: see
+        ``ENABLE_PACKED_PRE_PLAN``.
+        """
+        if not ENABLE_PACKED_PRE_PLAN:
+            return None
+        mgmt = self.submodule_management.get(batch.node_name)
+        if mgmt is None:
+            return None
+        try:
+            seq_lens = mgmt.submodule.predict_input_seq_lens(batch)
+        except Exception:
+            logger.debug(
+                "predict_input_seq_lens failed for node %r walk %r; "
+                "falling back to inline planning",
+                batch.node_name, batch.graph_walk, exc_info=True,
+            )
+            return None
+        if not seq_lens:
+            return None
+        return [int(s) for s in seq_lens]
+
     def reserve_replay_slot(self, batch: NodeBatch) -> int | None:
         """Allocate the next double-buffer slot for this batch and stash it
         on ``batch.metadata['cuda_graph_slot']``.
@@ -1135,14 +1194,18 @@ class KVCacheEngine(BaseEngine):
             info.requires_cfg for info in batch.per_request_info.values()
         )
         bs = len(batch.request_ids)
-        # Don't pass num_tokens — the runner derives it from the captured
-        # BASIC_BATCHED config. Non-decode (prefill) batches don't speculate
-        # and don't pre-reserve, so they go through ``run`` which advances
-        # the per-key counter itself.
+        # ``num_tokens`` stays None for BASIC_BATCHED (decode) batches — the
+        # runner derives it from the captured config. Packed (prefill)
+        # captures have no such per-capture token count, so we take it from
+        # the submodule's shape-only prediction when it offers one; without a
+        # prediction the packed key can't be resolved and we return None,
+        # which is the pre-existing eager/inline behaviour.
+        seq_lens = self._predicted_seq_lens(batch)
         slot = runner.reserve_slot(
             graph_walk=batch.graph_walk,
             requires_cfg=has_cfg,
             batch_size=bs,
+            num_tokens=sum(seq_lens) if seq_lens is not None else None,
         )
         if slot is not None:
             batch.metadata["cuda_graph_slot"] = slot
@@ -1162,11 +1225,13 @@ class KVCacheEngine(BaseEngine):
         )
         bs = len(batch.request_ids)
         slot = batch.metadata.get("cuda_graph_slot")
+        seq_lens = self._predicted_seq_lens(batch)
         runner.reset_pre_plan_state_for_slot(
             graph_walk=batch.graph_walk,
             requires_cfg=has_cfg,
             batch_size=bs,
             slot=slot,
+            num_tokens=sum(seq_lens) if seq_lens is not None else None,
         )
 
     def pre_plan_for_batch(
@@ -1194,6 +1259,7 @@ class KVCacheEngine(BaseEngine):
             info.requires_cfg for info in batch.per_request_info.values()
         )
         slot = batch.metadata.get("cuda_graph_slot")
+        seq_lens = self._predicted_seq_lens(batch)
         return runner.pre_plan_for_batch(
             graph_walk=batch.graph_walk,
             requires_cfg=has_cfg,
@@ -1201,6 +1267,8 @@ class KVCacheEngine(BaseEngine):
             per_request_info=batch.per_request_info,
             prev_completion_event=prev_completion_event,
             slot=slot,
+            num_tokens=sum(seq_lens) if seq_lens is not None else None,
+            seq_lens=seq_lens,
         )
 
     def add_request(
